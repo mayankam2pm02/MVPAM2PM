@@ -741,7 +741,10 @@ export default function Candidates() {
           jd: job.jd,
           candidateName: c.name,
           qualifyingQuestions: job.qualifying_questions || [],
-          requiredSkills: job.skills || []
+          requiredSkills: job.skills || [],
+          jobTitle: job.title,
+          jobDepartment: job.department,
+          jobExperience: job.experience
         })
         map[c.id] = res
       } catch {

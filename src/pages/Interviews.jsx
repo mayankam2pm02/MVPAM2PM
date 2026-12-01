@@ -1,22 +1,31 @@
 import { useState, useEffect } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { fetchInterviewApplications, updateApplication, fetchAllApplications, fetchConsentAuditLogs, updateCandidate } from '../lib/supabase.js'
 import NotificationBell from '../components/layout/NotificationBell.jsx'
 import {
   Calendar, Video, FileText, Phone, Mail, MessageCircle,
-  CheckCircle, Copy, X, User, Users, Search, Briefcase, ChevronDown,
-  Clock, ChevronLeft, ChevronRight, ListFilter, HelpCircle, ArrowRight
+  CheckCircle, XCircle, Copy, X, User, Users, Search, Briefcase, ChevronDown,
+  Clock, ChevronLeft, ChevronRight, ListFilter, HelpCircle, ArrowRight, RotateCcw
 } from 'lucide-react'
-import { buildEmailDraft, getCleanCandidateEmail } from '../lib/emailUtils.js'
+import { buildEmailDraft, getCleanCandidateEmail, resolveSenderName } from '../lib/emailUtils.js'
 import { getCleanCandidateName } from '../lib/nameUtils.js'
+import { useAuth } from '../lib/auth.jsx'
 
-function openInterviewEmail(email, name, jobTitle) {
+function openInterviewEmail(email, name, jobTitle, sender) {
   const clean = email && !/cv\.import|noemail/i.test(email) ? email : ''
   if (!clean) {
     alert('No valid email on file for this candidate.')
     return
   }
 
-  const draft = buildEmailDraft({ type: 'interview', recipientEmail: email, name, jobTitle })
+  const draft = buildEmailDraft({
+    type: 'interview',
+    recipientEmail: email,
+    name,
+    jobTitle,
+    senderName: sender?.name,
+    senderEmail: sender?.email,
+  })
   const mailtoUrl = `mailto:${encodeURIComponent(draft.to)}?subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`
   const gmailUrl = `https://mail.google.com/mail/?view=cm&to=${encodeURIComponent(draft.to)}&su=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`
   const outlookUrl = `https://outlook.live.com/mail/0/deeplink/compose?to=${encodeURIComponent(draft.to)}&subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`
@@ -30,10 +39,16 @@ function openInterviewEmail(email, name, jobTitle) {
 
 // ─── Schedule Modal ────────────────────────────────────────────
 function ScheduleModal({ app, onClose, onScheduled }) {
+  const { user } = useAuth()
   const candidate = app.candidates || {}
   const job       = app.jobs       || {}
   const isVideo   = app.status === 'video_interview'
   const typeName  = isVideo ? 'AI Video Interview' : 'Manual Interview'
+  const senderDisplay = resolveSenderName({
+    senderName: user?.name,
+    senderEmail: user?.email,
+    fallbackName: user?.company_name || 'Hiring Team',
+  })
 
   const [date, setDate]               = useState('')
   const [time, setTime]               = useState('')
@@ -81,7 +96,7 @@ Interview Details:
 Please feel free to reach out if you have any questions.
 
 Best regards,
-Mr. Manager Team`
+${senderDisplay}`
     : ''
 
   function buildWAMessage(toRole) {
@@ -92,7 +107,7 @@ Mr. Manager Team`
     const body = toRole === 'interviewer'
       ? `You have been scheduled to interview *${targetCandidateName}* for the *${job.title || 'position'}* role${job.department ? ` (${job.department})` : ''}.`
       : `Your interview for the *${job.title || 'position'}* role${job.department ? ` (${job.department})` : ''} has been scheduled.`
-    return `${greeting}\n\n${body}\n\n*Interview Details:*\n• Type: ${typeName}\n• Date: ${dateDisplay}\n• Time: ${timeDisplay}${meetingLink ? `\n• Link: ${meetingLink}` : ''}${notes ? `\n\nNotes: ${notes}` : ''}\n\nBest regards,\nMr. Manager Team`
+    return `${greeting}\n\n${body}\n\n*Interview Details:*\n• Type: ${typeName}\n• Date: ${dateDisplay}\n• Time: ${timeDisplay}${meetingLink ? `\n• Link: ${meetingLink}` : ''}${notes ? `\n\nNotes: ${notes}` : ''}\n\nBest regards,\n${senderDisplay}`
   }
 
   async function handleSchedule() {
@@ -511,13 +526,209 @@ function SimpleCalendar({ scheduledDates }) {
   )
 }
 
+// ─── Interview Decision Modal (Approve / Reject) ──────────────
+function InterviewDecisionModal({ app, action, onClose, onDecided }) {
+  const candidate = app.candidates || {}
+  const job       = app.jobs       || {}
+  const candName  = getCleanCandidateName(candidate) || 'Candidate'
+  const isApprove = action === 'approve'
+  const isVideo   = app.status === 'video_interview'
+
+  const [nextStage, setNextStage] = useState('interview_done') // 'interview_done' | 'manual_round'
+  const [feedback, setFeedback]   = useState(app.interview_feedback || '')
+  const [saving, setSaving]       = useState(false)
+  const [error, setError]         = useState('')
+
+  async function handleConfirm() {
+    setSaving(true)
+    setError('')
+    try {
+      const targetStatus = isApprove
+        ? (isVideo ? nextStage : 'interview_done')
+        : 'rejected'
+
+      const roundLabel = isVideo ? 'AI Video Interview' : 'Manual Interview'
+      const trimmedFeedback = feedback.trim()
+      const defaultNote = isApprove
+        ? (targetStatus === 'manual_round' ? `Approved in ${roundLabel} — moved to Manual Round` : `Approved in ${roundLabel}`)
+        : `Rejected in ${roundLabel}`
+
+      const updates = {
+        status: targetStatus,
+        interview_feedback: trimmedFeedback || defaultNote,
+        interview_done_at: new Date().toISOString(),
+      }
+
+      const updated = await updateApplication(app.id, updates)
+      const merged = {
+        ...app,
+        ...updated,
+        ...updates,
+        candidates: updated?.candidates || app.candidates,
+        jobs: updated?.jobs || app.jobs,
+      }
+      onDecided(merged, targetStatus)
+      onClose()
+    } catch (e) {
+      setError(e.message || 'Failed to update candidate status.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div
+      style={{
+        position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.55)', zIndex: 1000,
+        display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, backdropFilter: 'blur(2px)'
+      }}
+      onClick={e => e.target === e.currentTarget && !saving && onClose()}
+    >
+      <div style={{
+        background: '#FFF', borderRadius: 16, width: '100%', maxWidth: 460,
+        boxShadow: '0 24px 64px rgba(0,0,0,0.22)', overflow: 'hidden', border: '1px solid var(--border)'
+      }}>
+        {/* Header */}
+        <div style={{
+          padding: '18px 22px', borderBottom: '1px solid var(--border)',
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+          background: isApprove ? '#F0FDF4' : '#FEF2F2'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{
+              width: 34, height: 34, borderRadius: '50%',
+              background: isApprove ? '#DCFCE7' : '#FEE2E2',
+              color: isApprove ? '#15803D' : '#DC2626',
+              display: 'flex', alignItems: 'center', justifyContent: 'center'
+            }}>
+              {isApprove ? <CheckCircle size={18} /> : <XCircle size={18} />}
+            </div>
+            <div>
+              <h3 style={{ fontSize: 15, fontWeight: 700, color: 'var(--text-1)', margin: 0 }}>
+                {isApprove ? 'Approve Interview' : 'Reject Candidate'}
+              </h3>
+              <p style={{ fontSize: 12, color: 'var(--text-3)', margin: '2px 0 0' }}>
+                {candName}{job.title ? ` • ${job.title}` : ''}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-3)', padding: 4 }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div style={{ padding: '20px 22px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {error && (
+            <div style={{ padding: '10px 12px', borderRadius: 8, background: '#FEF2F2', color: '#DC2626', fontSize: 12 }}>
+              {error}
+            </div>
+          )}
+
+          {isApprove && isVideo && (
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-2)', display: 'block', marginBottom: 8 }}>
+                Next Stage
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <button
+                  type="button"
+                  onClick={() => setNextStage('interview_done')}
+                  style={{
+                    padding: '10px 12px', borderRadius: 10, textAlign: 'left', cursor: 'pointer',
+                    border: nextStage === 'interview_done' ? '2px solid #10B981' : '1px solid var(--border)',
+                    background: nextStage === 'interview_done' ? '#ECFDF5' : '#FFF'
+                  }}
+                >
+                  <div style={{ fontSize: 12, fontWeight: 700, color: '#065F46' }}>Interview Passed</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 2 }}>Ready for offer / hiring</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNextStage('manual_round')}
+                  style={{
+                    padding: '10px 12px', borderRadius: 10, textAlign: 'left', cursor: 'pointer',
+                    border: nextStage === 'manual_round' ? '2px solid #4F46E5' : '1px solid var(--border)',
+                    background: nextStage === 'manual_round' ? '#EEF2FF' : '#FFF'
+                  }}
+                >
+                  <div style={{ fontSize: 12, fontWeight: 700, color: '#3730A3' }}>Move to Manual Round</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 2 }}>Schedule next interview</div>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-2)', display: 'block', marginBottom: 6 }}>
+              {isApprove ? 'Interview Feedback / Notes (optional)' : 'Rejection Reason / Feedback (optional)'}
+            </label>
+            <textarea
+              value={feedback}
+              onChange={e => setFeedback(e.target.value)}
+              placeholder={
+                isApprove
+                  ? 'Strong communication, good technical depth, recommended for next step...'
+                  : 'Reason for rejection or areas where candidate fell short...'
+              }
+              rows={3}
+              style={{
+                width: '100%', boxSizing: 'border-box', padding: '10px 12px', borderRadius: 10,
+                border: '1px solid var(--border)', fontSize: 13, resize: 'vertical', outline: 'none', fontFamily: 'inherit'
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div style={{
+          padding: '14px 22px', borderTop: '1px solid var(--border)', background: '#F8F9FC',
+          display: 'flex', justifyContent: 'flex-end', gap: 10
+        }}>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={onClose}
+            disabled={saving}
+            style={{ height: 36, padding: '0 14px' }}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={handleConfirm}
+            disabled={saving}
+            style={{
+              height: 36, padding: '0 16px', borderRadius: 8, border: 'none', cursor: saving ? 'not-allowed' : 'pointer',
+              background: isApprove ? '#10B981' : '#EF4444', color: '#FFF',
+              fontSize: 13, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6,
+              opacity: saving ? 0.7 : 1
+            }}
+          >
+            {isApprove ? <CheckCircle size={14} /> : <XCircle size={14} />}
+            {saving ? 'Saving...' : (isApprove ? 'Confirm Approval' : 'Confirm Rejection')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ─── Main Page ────────────────────────────────────────────────
 export default function Interviews() {
+  const { user } = useAuth()
+  const navigate = useNavigate()
   const [apps, setApps]             = useState([])
   const [allApps, setAllApps]       = useState([])
   const [loading, setLoading]       = useState(true)
-  const [activeTab, setActiveTab]   = useState('ai') // 'ai' | 'manual' | 'scheduler' | 'consent_logs'
+  const [activeTab, setActiveTab]   = useState('ai') // 'ai' | 'manual' | 'decisions' | 'scheduler' | 'consent_logs'
   const [scheduling, setScheduling] = useState(null)
+  const [decisionTarget, setDecisionTarget] = useState(null) // { app, action: 'approve' | 'reject' }
 
   const [schedulerUrl, setSchedulerUrl] = useState(localStorage.getItem('company_scheduler_url') || 'https://cal.com/cosphere-hiring/interview')
   const [auditLogs, setAuditLogs] = useState([])
@@ -531,7 +742,7 @@ export default function Interviews() {
   const [sortBy, setSortBy]         = useState('newest')
 
   useEffect(() => {
-    Promise.all([fetchInterviewApplications(), fetchAllApplications(), fetchConsentAuditLogs()])
+    Promise.all([fetchInterviewApplications(user?.company_id), fetchAllApplications(user?.company_id), fetchConsentAuditLogs()])
       .then(([ia, aa, logs]) => {
         setApps(ia || [])
         setAllApps(aa || [])
@@ -539,24 +750,74 @@ export default function Interviews() {
       })
       .catch(console.error)
       .finally(() => setLoading(false))
-  }, [])
+  }, [user?.company_id])
 
   function onScheduled(updated) {
-    setApps(prev => prev.map(a => a.id === updated.id ? updated : a))
-    setAllApps(prev => prev.map(a => a.id === updated.id ? updated : a))
+    setApps(prev => prev.map(a => a.id === updated.id ? { ...a, ...updated, candidates: updated?.candidates || a.candidates, jobs: updated?.jobs || a.jobs } : a))
+    setAllApps(prev => prev.map(a => a.id === updated.id ? { ...a, ...updated, candidates: updated?.candidates || a.candidates, jobs: updated?.jobs || a.jobs } : a))
   }
 
-  // Seeding mockup data if database is empty for a gorgeous preview
-  const isEmptyDB = apps.length === 0
+  function onDecided(updatedApp, targetStatus) {
+    const candName = getCleanCandidateName(updatedApp.candidates) || 'Candidate'
 
-  const aiApps     = isEmptyDB ? [] : apps.filter(a => a.status === 'video_interview')
-  const manualApps = isEmptyDB ? [] : apps.filter(a => a.status === 'manual_round')
-  const tabApps    = activeTab === 'ai' ? aiApps : manualApps
+    if (['video_interview', 'manual_round'].includes(targetStatus)) {
+      setApps(prev => {
+        const exists = prev.some(a => a.id === updatedApp.id)
+        return exists
+          ? prev.map(a => a.id === updatedApp.id ? updatedApp : a)
+          : [updatedApp, ...prev]
+      })
+    } else {
+      setApps(prev => prev.filter(a => a.id !== updatedApp.id))
+    }
+
+    setAllApps(prev => {
+      const exists = prev.some(a => a.id === updatedApp.id)
+      return exists
+        ? prev.map(a => a.id === updatedApp.id ? updatedApp : a)
+        : [updatedApp, ...prev]
+    })
+
+    if (targetStatus === 'manual_round') {
+      setMsg(`✅ ${candName} approved and moved to Manual Interview.`)
+    } else if (targetStatus === 'interview_done') {
+      setMsg(`✅ ${candName} approved — interview marked as passed.`)
+    } else if (targetStatus === 'rejected') {
+      setMsg(`❌ ${candName} marked as rejected.`)
+    } else {
+      setMsg(`✅ ${candName} updated.`)
+    }
+    setTimeout(() => setMsg(''), 5000)
+  }
+
+  async function handleMoveBackToInterview(app, round = 'manual_round') {
+    const candName = getCleanCandidateName(app.candidates) || 'Candidate'
+    try {
+      const updated = await updateApplication(app.id, { status: round })
+      const merged = {
+        ...app,
+        ...updated,
+        status: round,
+        candidates: updated?.candidates || app.candidates,
+        jobs: updated?.jobs || app.jobs,
+      }
+      onDecided(merged, round)
+      setMsg(`✅ ${candName} moved back to ${round === 'video_interview' ? 'AI Video Interview' : 'Manual Interview'}.`)
+    } catch (e) {
+      setMsg(`❌ Failed to update ${candName}: ${e.message}`)
+    }
+  }
+
+  const aiApps       = apps.filter(a => a.status === 'video_interview')
+  const manualApps   = apps.filter(a => a.status === 'manual_round')
+  const decisionApps = allApps.filter(a => ['interview_done', 'offer_sent', 'hired', 'rejected'].includes(a.status))
+  const isEmptyDB    = apps.length === 0 && decisionApps.length === 0
+  const tabApps      = activeTab === 'ai' ? aiApps : activeTab === 'manual' ? manualApps : decisionApps
 
   // Calculate live statistics
   const scheduledCountAI = aiApps.filter(a => a.interview_date).length
   const scheduledCountManual = manualApps.filter(a => a.interview_date).length
-  const completedCount = allApps.filter(a => a.status === 'interview_done').length
+  const completedCount = allApps.filter(a => ['interview_done', 'offer_sent', 'hired'].includes(a.status)).length
   const totalScheduled = allApps.filter(a => a.interview_date).length
   const completionRate = totalScheduled > 0 ? Math.round((completedCount / totalScheduled) * 100) : 0
 
@@ -609,10 +870,18 @@ export default function Interviews() {
 
     // Status Filter
     const isScheduled = !!app.interview_date
-    const matchStatus =
-      statusFilter === 'all' ||
-      (statusFilter === 'scheduled' && isScheduled) ||
-      (statusFilter === 'pending' && !isScheduled)
+    const isApprovedStatus = ['interview_done', 'offer_sent', 'hired'].includes(app.status)
+    const matchStatus = activeTab === 'decisions'
+      ? (
+          statusFilter === 'all' ||
+          (statusFilter === 'approved' && isApprovedStatus) ||
+          (statusFilter === 'rejected' && app.status === 'rejected')
+        )
+      : (
+          statusFilter === 'all' ||
+          (statusFilter === 'scheduled' && isScheduled) ||
+          (statusFilter === 'pending' && !isScheduled)
+        )
 
     // Job Profile Filter
     const matchJob = jobFilter === 'all' || job.id === jobFilter
@@ -666,7 +935,7 @@ export default function Interviews() {
             Interviews
           </h1>
           <p style={{ color: 'var(--text-3)', fontSize: 13, fontWeight: 400 }}>
-            {isEmptyDB ? '0' : aiApps.length} AI video <span style={{ margin: '0 4px' }}>•</span> {isEmptyDB ? '0' : manualApps.length} manual round
+            {aiApps.length} AI video <span style={{ margin: '0 4px' }}>•</span> {manualApps.length} manual round <span style={{ margin: '0 4px' }}>•</span> {decisionApps.length} decided
           </p>
         </div>
 
@@ -727,7 +996,7 @@ export default function Interviews() {
       <div className="tabs" style={{ marginBottom: 20, display: 'flex', gap: 6, background: '#EFF1F5', padding: 4, borderRadius: 10, width: 'fit-content', flexWrap: 'wrap' }}>
         <button
           className={`tab-btn ${activeTab === 'ai' ? 'active' : ''}`}
-          onClick={() => setActiveTab('ai')}
+          onClick={() => { setActiveTab('ai'); setStatusFilter('all') }}
           style={{
             display: 'inline-flex',
             alignItems: 'center',
@@ -745,11 +1014,11 @@ export default function Interviews() {
             boxShadow: activeTab === 'ai' ? '0 2px 6px rgba(0,0,0,0.05)' : 'none'
           }}
         >
-          <Video size={14} /> AI Video Interview ({isEmptyDB ? 0 : aiApps.length})
+          <Video size={14} /> AI Video Interview ({aiApps.length})
         </button>
         <button
           className={`tab-btn ${activeTab === 'manual' ? 'active' : ''}`}
-          onClick={() => setActiveTab('manual')}
+          onClick={() => { setActiveTab('manual'); setStatusFilter('all') }}
           style={{
             display: 'inline-flex',
             alignItems: 'center',
@@ -767,7 +1036,29 @@ export default function Interviews() {
             boxShadow: activeTab === 'manual' ? '0 2px 6px rgba(0,0,0,0.05)' : 'none'
           }}
         >
-          <FileText size={14} /> Manual Interview ({isEmptyDB ? 0 : manualApps.length})
+          <FileText size={14} /> Manual Interview ({manualApps.length})
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'decisions' ? 'active' : ''}`}
+          onClick={() => { setActiveTab('decisions'); setStatusFilter('all') }}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
+            border: 'none',
+            outline: 'none',
+            padding: '8px 16px',
+            borderRadius: 8,
+            fontSize: 13,
+            fontWeight: 600,
+            cursor: 'pointer',
+            transition: 'all 0.2s',
+            background: activeTab === 'decisions' ? '#FFF' : 'transparent',
+            color: activeTab === 'decisions' ? '#4F46E5' : 'var(--text-3)',
+            boxShadow: activeTab === 'decisions' ? '0 2px 6px rgba(0,0,0,0.05)' : 'none'
+          }}
+        >
+          <CheckCircle size={14} /> Approved / Rejected ({decisionApps.length})
         </button>
         <button
           className={`tab-btn ${activeTab === 'scheduler' ? 'active' : ''}`}
@@ -815,7 +1106,7 @@ export default function Interviews() {
         </button>
       </div>
 
-      {(activeTab === 'ai' || activeTab === 'manual') ? (
+      {(activeTab === 'ai' || activeTab === 'manual' || activeTab === 'decisions') ? (
         <>
         {/* Metrics Row */}
       <div style={{
@@ -886,9 +1177,18 @@ export default function Interviews() {
               cursor: 'pointer'
             }}
           >
-            <option value="all">All Status</option>
-            <option value="scheduled">Scheduled</option>
-            <option value="pending">Pending</option>
+            <option value="all">{activeTab === 'decisions' ? 'All Decisions' : 'All Status'}</option>
+            {activeTab === 'decisions' ? (
+              <>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+              </>
+            ) : (
+              <>
+                <option value="scheduled">Scheduled</option>
+                <option value="pending">Pending</option>
+              </>
+            )}
           </select>
           <ChevronDown size={14} color="var(--text-3)" style={{ position: 'absolute', right: 12, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }} />
         </div>
@@ -1008,10 +1308,12 @@ export default function Interviews() {
               </div>
 
               <h2 style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-1)', marginBottom: 8 }}>
-                No interviews scheduled yet
+                {activeTab === 'decisions' ? 'No interview decisions yet' : 'No interviews scheduled yet'}
               </h2>
               <p style={{ color: 'var(--text-3)', fontSize: 13, lineHeight: 1.6, maxWidth: 440, margin: '0 auto 24px' }}>
-                Looks like you don't have any interviews here yet. Transfer candidates to "AI Video Interview" or schedule manual interviews from the hiring pipeline.
+                {activeTab === 'decisions'
+                  ? 'Candidates you approve or reject in AI Video Interview or Manual Interview will appear here along with their feedback.'
+                  : 'Looks like you don\'t have any interviews here yet. Transfer candidates to "AI Video Interview" or schedule manual interviews from the hiring pipeline.'}
               </p>
 
               <div style={{ display: 'flex', gap: 12, justifyContent: 'center' }}>
@@ -1092,21 +1394,34 @@ export default function Interviews() {
                       <div style={{ flex: 1, minWidth: 160 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                           <h3 style={{ fontSize: 14, fontWeight: 700, color: 'var(--text-1)' }}>{getCleanCandidateName(candidate)}</h3>
-                          {isScheduled && (
+                          {isScheduled && activeTab !== 'decisions' && (
                             <span style={{ fontSize: 9, fontWeight: 700, color: '#10B981', background: '#ECFDF5', padding: '1px 6px', borderRadius: 99 }}>
                               Scheduled
                             </span>
                           )}
-                          <span style={{
-                            fontSize: 9,
-                            fontWeight: 700,
-                            color: app.status === 'video_interview' ? '#7C3AED' : '#2563EB',
-                            background: app.status === 'video_interview' ? '#F5F3FF' : '#EFF6FF',
-                            padding: '1px 6px',
-                            borderRadius: 99
-                          }}>
-                            {app.status === 'video_interview' ? 'AI Video' : 'Manual Round'}
-                          </span>
+                          {(() => {
+                            const badgeMap = {
+                              video_interview: { label: 'AI Video', color: '#7C3AED', bg: '#F5F3FF' },
+                              manual_round:    { label: 'Manual Round', color: '#2563EB', bg: '#EFF6FF' },
+                              interview_done:  { label: 'Approved', color: '#059669', bg: '#ECFDF5' },
+                              offer_sent:      { label: 'Approved · Offer Sent', color: '#059669', bg: '#ECFDF5' },
+                              hired:           { label: 'Approved · Hired', color: '#047857', bg: '#D1FAE5' },
+                              rejected:        { label: 'Rejected', color: '#DC2626', bg: '#FEF2F2' },
+                            }
+                            const b = badgeMap[app.status] || { label: app.status, color: '#475569', bg: '#F1F5F9' }
+                            return (
+                              <span style={{
+                                fontSize: 9,
+                                fontWeight: 700,
+                                color: b.color,
+                                background: b.bg,
+                                padding: '2px 7px',
+                                borderRadius: 99
+                              }}>
+                                {b.label}
+                              </span>
+                            )
+                          })()}
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
@@ -1152,6 +1467,22 @@ export default function Interviews() {
                       </div>
                     )}
 
+                    {/* Interview feedback / decision note */}
+                    {app.interview_feedback && (
+                      <div style={{
+                        marginTop: 10,
+                        padding: '8px 12px',
+                        background: app.status === 'rejected' ? '#FEF2F2' : '#F0FDF4',
+                        border: `1px solid ${app.status === 'rejected' ? '#FECACA' : '#BBF7D0'}`,
+                        borderRadius: 8,
+                        fontSize: 12,
+                        color: app.status === 'rejected' ? '#991B1B' : '#166534',
+                        lineHeight: 1.45
+                      }}>
+                        <strong>Feedback:</strong> {app.interview_feedback}
+                      </div>
+                    )}
+
                     {/* Action footer */}
                     <div style={{
                       display: 'flex',
@@ -1174,7 +1505,7 @@ export default function Interviews() {
 
                         <button
                           type="button"
-                          onClick={() => openInterviewEmail(candidate.email, getCleanCandidateName(candidate), job.title)}
+                          onClick={() => openInterviewEmail(candidate.email, getCleanCandidateName(candidate), job.title, user)}
                           style={{ background: 'none', border: 'none', display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--text-2)', fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>
                           <Mail size={12} color="#4F46E5" /> Email
                         </button>
@@ -1187,13 +1518,84 @@ export default function Interviews() {
                         </a>
                       </div>
 
-                      <button
-                        className="btn btn-primary btn-sm"
-                        onClick={() => setScheduling(app)}
-                        style={{ height: 32, padding: '0 12px', fontSize: 12 }}
-                      >
-                        <Calendar size={12} /> {isScheduled ? 'Reschedule' : 'Schedule'}
-                      </button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        {activeTab !== 'decisions' ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setDecisionTarget({ app, action: 'approve' })}
+                              style={{
+                                height: 32, padding: '0 12px', fontSize: 12, fontWeight: 600, borderRadius: 8,
+                                border: '1px solid #A7F3D0', background: '#ECFDF5', color: '#059669',
+                                display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer'
+                              }}
+                            >
+                              <CheckCircle size={13} /> Approve
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDecisionTarget({ app, action: 'reject' })}
+                              style={{
+                                height: 32, padding: '0 12px', fontSize: 12, fontWeight: 600, borderRadius: 8,
+                                border: '1px solid #FECACA', background: '#FEF2F2', color: '#DC2626',
+                                display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer'
+                              }}
+                            >
+                              <XCircle size={13} /> Reject
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => setScheduling(app)}
+                              style={{ height: 32, padding: '0 12px', fontSize: 12 }}
+                            >
+                              <Calendar size={12} /> {isScheduled ? 'Reschedule' : 'Schedule'}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {app.status === 'rejected' && (
+                              <button
+                                type="button"
+                                onClick={() => setDecisionTarget({ app, action: 'approve' })}
+                                style={{
+                                  height: 32, padding: '0 12px', fontSize: 12, fontWeight: 600, borderRadius: 8,
+                                  border: '1px solid #A7F3D0', background: '#ECFDF5', color: '#059669',
+                                  display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer'
+                                }}
+                              >
+                                <CheckCircle size={13} /> Approve
+                              </button>
+                            )}
+                            {app.status === 'interview_done' && (
+                              <button
+                                type="button"
+                                onClick={() => setDecisionTarget({ app, action: 'reject' })}
+                                style={{
+                                  height: 32, padding: '0 12px', fontSize: 12, fontWeight: 600, borderRadius: 8,
+                                  border: '1px solid #FECACA', background: '#FEF2F2', color: '#DC2626',
+                                  display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer'
+                                }}
+                              >
+                                <XCircle size={13} /> Reject
+                              </button>
+                            )}
+                            {(app.status === 'interview_done' || app.status === 'rejected') && (
+                              <button
+                                type="button"
+                                onClick={() => handleMoveBackToInterview(app, 'manual_round')}
+                                style={{
+                                  height: 32, padding: '0 12px', fontSize: 12, fontWeight: 600, borderRadius: 8,
+                                  border: '1px solid var(--border)', background: '#FFF', color: 'var(--text-2)',
+                                  display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer'
+                                }}
+                              >
+                                <RotateCcw size={12} /> Reopen Interview
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
                     </div>
 
                   </div>
@@ -1529,6 +1931,15 @@ export default function Interviews() {
         app={scheduling}
         onClose={() => setScheduling(null)}
         onScheduled={onScheduled}
+      />
+    )}
+
+    {decisionTarget && (
+      <InterviewDecisionModal
+        app={decisionTarget.app}
+        action={decisionTarget.action}
+        onClose={() => setDecisionTarget(null)}
+        onDecided={onDecided}
       />
     )}
   </div>

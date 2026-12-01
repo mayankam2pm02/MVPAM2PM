@@ -458,13 +458,19 @@ export default function Settings() {
       let emailError = ''
       if (resetEmailIt && isRealEmailAddress(resetMember.email)) {
         try {
-          await sendPasswordResetByAdminEmail({
+          const mailRes = await sendPasswordResetByAdminEmail({
             employeeName: resetMember.name,
             employeeEmail: resetMember.email,
             password: newPassword,
-            companyName: user?.company_name || 'AM2PM Support'
+            companyName: user?.company_name,
+            senderName: user?.name,
+            senderEmail: user?.email
           })
-          emailed = true
+          if (mailRes?.sent) {
+            emailed = true
+          } else {
+            emailError = mailRes?.reason || 'Email was not sent automatically (opened draft in your mail app).'
+          }
         } catch (mailErr) {
           emailError = mailErr?.message || 'Email could not be sent'
         }
@@ -634,18 +640,24 @@ export default function Settings() {
       let emailNotice = ''
       if (sendEmailCredentials) {
         try {
-          await sendEmployeeWelcomeEmail({
+          const mailRes = await sendEmployeeWelcomeEmail({
             employeeName: form.name.trim(),
             employeeEmail: form.email.trim(),
             employeeId: res.emp_id,
             password: passwordToUse,
             role: ROLES_CONFIG[form.role]?.label || form.role,
-            companyName: user?.company_name || 'AM2PM Support'
+            companyName: user?.company_name,
+            senderName: user?.name,
+            senderEmail: user?.email
           })
-          emailNotice = ' ✉️ Login credentials (ID & password) sent to agent email.'
+          if (mailRes?.sent) {
+            emailNotice = ' ✉️ Login credentials (ID & password) sent to agent email.'
+          } else {
+            emailNotice = ` ⚠️ Email not sent automatically (${mailRes?.reason || 'opened mail draft'}). Please copy and share credentials manually.`
+          }
         } catch (emailErr) {
           console.warn('Failed to dispatch welcome credentials email:', emailErr)
-          emailNotice = ' (Email simulated or check email settings).'
+          emailNotice = ` ⚠️ Email failed: ${emailErr?.message || 'check email configuration'}. Please copy and share credentials manually.`
         }
       }
 

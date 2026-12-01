@@ -1,3 +1,10 @@
+import {
+  extractSkillsFromJD,
+  parseRequiredExperience,
+  scoreResumeDeterministic,
+  normalizeLLMScreeningResult,
+} from './scoring.js'
+
 const API_URL = '/anthropic/v1/messages'
 const MODEL   = 'claude-haiku-4-5-20251001'
 const rawKey = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_CLAUDE_API_KEY : (typeof process !== 'undefined' ? process.env?.VITE_CLAUDE_API_KEY : null)
@@ -184,23 +191,26 @@ const DOMAIN_SKILL_PRESETS = {
 
 export function extractSkillsFromText(text = '') {
   if (!text) return []
-  const skills = []
+  const skills = [...extractSkillsFromJD(text)]
   const lines = text.split('\n')
   let inSkillsSection = false
   
   for (const line of lines) {
     const trimmed = line.trim()
-    if (/^(skills|key skills|requirements|must have|technical skills|qualifications):/i.test(trimmed)) {
+    if (/^(?:skills|key skills|requirements|must have|technical skills|qualifications)(?:\s*\([^)]*\))?\s*:?\s*$/i.test(trimmed)) {
       inSkillsSection = true
       continue
     }
-    if (inSkillsSection && /^(responsibilities|what we offer|nice to have|about us|role summary):/i.test(trimmed)) {
+    if (inSkillsSection && /^(?:responsibilities|key responsibilities|what we offer|nice to have|about us|role summary)\s*:?\s*$/i.test(trimmed)) {
       inSkillsSection = false
     }
-    if (inSkillsSection && trimmed.startsWith('-')) {
-      const item = trimmed.replace(/^[-*•]\s*/, '').replace(/^(strong proficiency in|experience with|knowledge of|proven track record in)\s*/i, '').trim()
-      if (item && item.length < 50) {
-        item.split(/[,/]/).forEach(s => {
+    if (inSkillsSection && /^[-*•]/.test(trimmed)) {
+      const item = trimmed
+        .replace(/^[-*•]\s*/, '')
+        .replace(/^(?:strong proficiency in|experience with|knowledge of|proven track record in|proficiency in)\s*:?\s*/i, '')
+        .trim()
+      if (item && item.length < 60 && !/^(?:relevant experience|excellent communication|proven track record)/i.test(item)) {
+        item.split(/[,;]/).forEach(s => {
           const sTrim = s.trim()
           if (sTrim && sTrim.length > 1 && sTrim.length < 35) skills.push(sTrim)
         })
@@ -267,19 +277,27 @@ Return ONLY this JSON structure:
   const presetSkills = DOMAIN_SKILL_PRESETS[dept] || DOMAIN_SKILL_PRESETS['Engineering']
   const matchedPresets = presetSkills.filter(s => (jd || '').toLowerCase().includes(s.toLowerCase()) || roleTitle.toLowerCase().includes(s.toLowerCase()))
 
-  const combinedSkills = [...new Set([...userSkills, ...extractedFromJD, ...matchedPresets, ...presetSkills.slice(0, 6)])].slice(0, 8)
+  const primaryDetected = [...new Set([...userSkills, ...extractedFromJD, ...matchedPresets])]
+  const combinedSkills = (primaryDetected.length >= 3
+    ? primaryDetected
+    : [...new Set([...primaryDetected, ...presetSkills.slice(0, 5)])]
+  ).slice(0, 8)
 
-  let reqYears = 2
-  const expMatch = (experience || jd || '').match(/(\d+)\s*(?:\+|plus|[-–—]|to)?\s*(\d+)?\s*(?:years?|yrs?)/i)
-  if (expMatch) {
-    reqYears = parseInt(expMatch[1]) || 2
-  }
+  const parsedReqExp = parseRequiredExperience(experience, jd)
+  const reqYears = parsedReqExp.min > 0 ? Math.round(parsedReqExp.min) : (parsedReqExp.isFresher ? 0 : 2)
 
   const qList = []
-  qList.push({
-    question: `Does the candidate have at least ${reqYears} year${reqYears > 1 ? 's' : ''} of relevant professional experience as a ${roleTitle} or in a directly related role?`,
-    dealbreaker: true
-  })
+  if (reqYears > 0) {
+    qList.push({
+      question: `Does the candidate have at least ${reqYears} year${reqYears > 1 ? 's' : ''} of relevant professional experience as a ${roleTitle} or in a directly related role?`,
+      dealbreaker: true
+    })
+  } else {
+    qList.push({
+      question: `Does the candidate's background (projects, internships, or prior work) align with the ${roleTitle} role?`,
+      dealbreaker: true
+    })
+  }
 
   const primarySkills = combinedSkills.slice(0, 3)
   if (primarySkills.length > 0) {
@@ -320,257 +338,60 @@ Return ONLY this JSON structure:
 
 // ─── SCREEN RESUME ────────────────────────────────────────────
 
-export async function screenResume({ cvText, jd, candidateName, qualifyingQuestions = [], requiredSkills = [] }) {
-  const textLower = (cvText || '').toLowerCase()
-  const jdLower = (jd || '').toLowerCase()
-
-  // 1. Resolve Target Required Skills for this specific job
-  let targetSkills = []
-  if (Array.isArray(requiredSkills)) {
-    targetSkills = requiredSkills.map(s => String(s).trim()).filter(Boolean)
-  } else if (typeof requiredSkills === 'string' && requiredSkills.trim()) {
-    targetSkills = requiredSkills.split(',').map(s => s.trim()).filter(Boolean)
-  }
-  if (!targetSkills.length && jd) {
-    targetSkills = extractSkillsFromText(jd)
-  }
-  if (!targetSkills.length) {
-    const COMMON_SKILLS = [
-      'react', 'node.js', 'node', 'javascript', 'typescript', 'html', 'css', 'sql', 'postgresql', 'mongodb', 
-      'aws', 'gcp', 'docker', 'kubernetes', 'git', 'python', 'java', 'salesforce', 'crm', 'b2b sales', 
-      'negotiation', 'lead generation', 'cold calling', 'marketing', 'seo', 'ppc', 'copywriting', 
-      'product management', 'jira', 'agile', 'scrum', 'excel', 'communication', 'customer success', 
-      'operations', 'recruiting', 'onboarding', 'hr', 'finance', 'accounting'
-    ]
-    targetSkills = COMMON_SKILLS.filter(s => jdLower.includes(s.toLowerCase()))
-  }
-  if (!targetSkills.length) {
-    targetSkills = ['communication', 'teamwork', 'problem solving']
-  }
-
-  // 2. Estimate Candidate Experience from CV
-  let candExp = 0
-  const expRegex = /(\d+)\s*(?:years?|yrs?)\b/gi
-  let match
-  while ((match = expRegex.exec(cvText)) !== null) {
-    const val = parseInt(match[1])
-    if (val > candExp && val < 25) candExp = val
-  }
-  const yearRangeRegex = /\b(20\d{2})\s*(?:-|to)\s*(20\d{2}|present|current)\b/gi
-  let yearRangeCount = 0
-  while ((match = yearRangeRegex.exec(cvText)) !== null) {
-    const startYear = parseInt(match[1])
-    const endYear = match[2].toLowerCase().includes('pres') || match[2].toLowerCase().includes('curr') 
-      ? new Date().getFullYear() 
-      : parseInt(match[2])
-    const diff = endYear - startYear
-    if (diff > 0 && diff < 15) yearRangeCount += diff
-  }
-  candExp = Math.max(candExp, yearRangeCount)
-
-  // 3. Parse Required Experience from JD
-  let reqExp = 0
-  const reqExpRegex = /(\d+)\s*(?:years?|yrs?)\b/gi
-  let jdMatch
-  while ((jdMatch = reqExpRegex.exec(jd)) !== null) {
-    const val = parseInt(jdMatch[1])
-    if (val > reqExp && val < 15) reqExp = val
-  }
-
-  // 4. Calculate Skills Match using the job's actual required skills
-  const matchedSkills = targetSkills.filter(s => {
-    const escaped = s.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')
-    return new RegExp(`\\b${escaped}\\b`, 'i').test(textLower) || textLower.includes(s.toLowerCase())
-  })
-  const missingSkills = targetSkills.filter(s => !matchedSkills.includes(s))
-  const skillsScore = targetSkills.length > 0
-    ? Math.round((matchedSkills.length / targetSkills.length) * 100)
-    : 75
-
-  // 5. Calculate Experience Match
-  let expScore = 100
-  if (reqExp > 0) {
-    if (candExp >= reqExp) expScore = 100
-    else expScore = Math.max(20, Math.round((candExp / reqExp) * 100))
-  } else {
-    expScore = candExp > 0 ? 90 : 70
-  }
-
-  // 6. Estimate Education Match
-  let eduScore = 70
-  const eduKeywords = ['b.tech', 'm.tech', 'b.e.', 'mba', 'b.sc', 'm.sc', 'degree', 'iit', 'bits', 'university', 'college', 'graduate', 'bachelor', 'master', 'ca', 'icwa', 'cs', 'b.com', 'm.com']
-  const hasEdu = eduKeywords.filter(k => textLower.includes(k))
-  if (hasEdu.length >= 3) eduScore = 95
-  else if (hasEdu.length >= 1) eduScore = 85
-
-  // 7. Evaluate Qualifying Questions
-  let autoReject = false
-  let passedQuestionsCount = 0
-
-  const qualifyingResults = qualifyingQuestions.map(q => {
-    const qText = (q.question || '').toLowerCase()
-    let answer = 'Cannot determine'
-    let confidence = 'low'
-    let notes = 'Inferred from resume keyword check.'
-
-    if (qText.includes('experience') || qText.includes('years') || qText.includes('yrs')) {
-      const numMatch = qText.match(/(\d+)\+?\s*years?/)
-      if (numMatch) {
-        const qYears = parseInt(numMatch[1])
-        if (candExp >= qYears) {
-          answer = 'Yes'
-          confidence = 'high'
-          notes = `Candidate has approximately ${candExp} years of experience (meets/exceeds ${qYears} yrs).`
-          passedQuestionsCount += 1
-        } else if (candExp >= Math.max(1, qYears - 1)) {
-          answer = 'Partial'
-          confidence = 'medium'
-          notes = `Candidate has approximately ${candExp} years of experience (close to ${qYears} yrs).`
-          passedQuestionsCount += 0.5
-        } else {
-          answer = 'No'
-          confidence = 'high'
-          notes = `Candidate has only ${candExp} years of experience (below ${qYears} yrs required).`
-          if (q.dealbreaker) autoReject = true
-        }
-      } else {
-        if (candExp > 0) {
-          answer = 'Yes'
-          confidence = 'high'
-          notes = `Candidate has verifiable industry experience (${candExp} yrs).`
-          passedQuestionsCount += 1
-        } else {
-          answer = 'No'
-          confidence = 'medium'
-          notes = 'No clear years of professional experience identified.'
-          if (q.dealbreaker) autoReject = true
-        }
-      }
-    } else if (qText.includes('degree') || qText.includes('education') || qText.includes('certification')) {
-      if (hasEdu.length > 0) {
-        answer = 'Yes'
-        confidence = 'high'
-        notes = `Candidate lists educational background (${hasEdu.slice(0, 2).join(', ')}).`
-        passedQuestionsCount += 1
-      } else {
-        answer = 'Cannot determine'
-        confidence = 'low'
-        notes = 'Specific degree or certification not clearly identified in CV.'
-        passedQuestionsCount += 0.5
-      }
-    } else {
-      const mentionedSkills = targetSkills.filter(s => qText.includes(s.toLowerCase()))
-      if (mentionedSkills.length > 0) {
-        const found = mentionedSkills.filter(s => textLower.includes(s.toLowerCase()))
-        if (found.length === mentionedSkills.length) {
-          answer = 'Yes'
-          confidence = 'high'
-          notes = `Candidate resume mentions: ${found.join(', ')}.`
-          passedQuestionsCount += 1
-        } else if (found.length > 0) {
-          answer = 'Partial'
-          confidence = 'medium'
-          notes = `Mentions ${found.join(', ')}, but missing: ${mentionedSkills.filter(s => !found.includes(s)).join(', ')}.`
-          passedQuestionsCount += 0.5
-        } else {
-          answer = 'No'
-          confidence = 'high'
-          notes = `Resume does not mention required skills: ${mentionedSkills.join(', ')}.`
-          if (q.dealbreaker) autoReject = true
-        }
-      } else {
-        if (skillsScore >= 65) {
-          answer = 'Yes'
-          confidence = 'medium'
-          notes = 'Candidate background aligns with this requirement.'
-          passedQuestionsCount += 1
-        } else if (skillsScore >= 35) {
-          answer = 'Partial'
-          confidence = 'low'
-          notes = 'Partial skill alignment found in resume.'
-          passedQuestionsCount += 0.5
-        } else {
-          answer = 'No'
-          confidence = 'medium'
-          notes = 'Insufficient evidence in resume for this requirement.'
-          if (q.dealbreaker) autoReject = true
-        }
-      }
-    }
-
-    return {
-      question: q.question,
-      dealbreaker: !!q.dealbreaker,
-      inferredAnswer: answer,
-      confidence,
-      notes
-    }
+export async function screenResume({
+  cvText,
+  jd,
+  candidateName,
+  qualifyingQuestions = [],
+  requiredSkills = [],
+  jobTitle = '',
+  jobDepartment = '',
+  jobExperience = '',
+}) {
+  // Always compute accurate deterministic baseline first
+  const deterministicResult = scoreResumeDeterministic({
+    cvText,
+    jd,
+    candidateName,
+    qualifyingQuestions,
+    requiredSkills,
+    jobTitle,
+    jobDepartment,
+    jobExperience,
   })
 
-  // 8. Deterministic Fallback Score Calculation
-  if (!API_KEY) {
-    const questionsScore = qualifyingQuestions.length > 0
-      ? Math.round((passedQuestionsCount / qualifyingQuestions.length) * 100)
-      : skillsScore
-
-    let score = qualifyingQuestions.length > 0
-      ? Math.round((skillsScore * 0.35) + (questionsScore * 0.35) + (expScore * 0.20) + (eduScore * 0.10))
-      : Math.round((skillsScore * 0.45) + (expScore * 0.35) + (eduScore * 0.20))
-
-    if (autoReject) {
-      score = Math.min(score, 35)
-    }
-
-    let recommendation = 'maybe'
-    if (score >= 75) recommendation = 'shortlist'
-    else if (score < 45 || autoReject) recommendation = 'reject'
-
-    const strengths = []
-    if (matchedSkills.length > 0) {
-      strengths.push(`Proficient in role-specific skills: ${matchedSkills.slice(0, 4).join(', ')}.`)
-    }
-    if (candExp > 0) {
-      strengths.push(`Possesses around ${candExp} years of relevant professional experience.`)
-    }
-    if (strengths.length === 0) {
-      strengths.push('Candidate shows relevant foundational background.')
-    }
-
-    const gaps = []
-    if (missingSkills.length > 0) {
-      gaps.push(`Does not explicitly list required skills: ${missingSkills.slice(0, 3).join(', ')}.`)
-    }
-    if (reqExp > 0 && candExp < reqExp) {
-      gaps.push(`Experience (${candExp} years) is below the preferred ${reqExp} years.`)
-    }
-    if (autoReject) {
-      gaps.push('Failed a critical dealbreaker screening question.')
-    }
-
-    const summary = `Candidate ${candidateName || 'Applicant'} shows a ${score}% match based on ${targetSkills.length} job-specific skills and ${qualifyingQuestions.length} screening questions. Core matches include ${matchedSkills.slice(0, 3).join(', ') || 'general experience'}.`
-
-    return {
-      score,
-      recommendation,
-      strengths,
-      gaps,
-      summary,
-      experienceMatch: expScore,
-      skillsMatch: skillsScore,
-      educationMatch: eduScore,
-      qualifyingResults
-    }
+  // If no Claude key or CV is empty/unreadable, return deterministic result directly
+  if (!API_KEY || (cvText || '').trim().length < 30) {
+    return deterministicResult
   }
 
-  // 9. Claude LLM Mode
-  const system = localStorage.getItem('company_screening_prompt') || `You are an expert recruiter and talent acquisition professional.
-Screen resumes against the specific Job Description, Required Skills, and Qualifying Questions objectively and rigorously.
-Always respond with valid JSON only — no markdown fences, no explanation, no extra text.`
+  // Resolve clean skill list for LLM prompt context
+  const targetSkills = Array.isArray(requiredSkills)
+    ? requiredSkills.map(s => String(s).trim()).filter(Boolean)
+    : (typeof requiredSkills === 'string' && requiredSkills.trim()
+      ? requiredSkills.split(',').map(s => s.trim()).filter(Boolean)
+      : extractSkillsFromJD(jd))
+
+  const storedPrompt = typeof localStorage !== 'undefined' ? localStorage.getItem('company_screening_prompt') : null
+  const system = storedPrompt || `You are a strict, fair, and highly accurate Senior Technical & Operations Recruiter.
+Evaluate resumes objectively against the Job Description, Required Skills, Experience, and Qualifying Questions.
+CRITICAL ACCURACY RULES:
+1. NEVER count education/college dates (e.g., B.Tech 2016-2020) as work experience.
+2. Experience in an UNRELATED domain (e.g., Accountant applying for Software Engineer) must receive a low experienceMatch (<= 30).
+3. Treat close skill synonyms fairly (e.g., ReactJS = React, NodeJS = Node.js, Salesforce/HubSpot = CRM, Google Ads = PPC).
+4. Scoring rubric:
+   - 85-100: Exceptional match — meets experience & nearly all core skills in the same domain.
+   - 75-84: Strong shortlist — meets core skills & relevant experience with minor gaps.
+   - 50-74: Partial / Maybe — relevant domain but missing several key skills or below target experience.
+   - 30-49: Weak match — major skill/experience gaps.
+   - 0-29: Wrong domain / completely irrelevant or failed dealbreaker.
+5. Keep "score" consistent with the sub-scores (weight skills ~45%, relevant experience ~30%, role/question fit ~15%, education ~10%).
+6. Always respond with valid JSON ONLY — no markdown fences, no commentary.`
 
   const hasQQ = qualifyingQuestions.length > 0
   const qqBlock = hasQQ ? `
 
-QUALIFYING QUESTIONS (infer answers from the resume — be fair but honest):
+QUALIFYING QUESTIONS (infer answers strictly from resume evidence):
 ${qualifyingQuestions.map((q, i) => `Q${i + 1}${q.dealbreaker ? ' [DEALBREAKER]' : ''}: ${q.question}`).join('\n')}
 
 For each qualifying question return an object in "qualifyingResults":
@@ -578,22 +399,25 @@ For each qualifying question return an object in "qualifyingResults":
 
 IMPORTANT: If any DEALBREAKER question is answered "No" with high confidence, set recommendation to "reject" and cap score <= 35.` : ''
 
-  const prompt = `Screen this candidate specifically against this job's criteria and qualifying questions. Return ONLY a JSON object:
+  const prompt = `Screen this candidate strictly against this job's criteria. Return ONLY a JSON object:
 {
   "score": <integer 0-100>,
   "recommendation": <"shortlist" | "maybe" | "reject">,
-  "strengths": [<3-4 specific bullet points as strings>],
-  "gaps": [<2-3 specific gaps as strings, or empty array>],
-  "summary": "<2-sentence executive summary>",
+  "strengths": [<3-4 specific bullet points citing resume evidence>],
+  "gaps": [<2-3 specific gaps, or empty array>],
+  "summary": "<2-sentence objective executive summary>",
   "experienceMatch": <integer 0-100>,
   "skillsMatch": <integer 0-100>,
   "educationMatch": <integer 0-100>${hasQQ ? ',\n  "qualifyingResults": [<array of qualifying question result objects>]' : ''}
 }
 
-Scoring guide: 75+ = shortlist, 45-74 = maybe, below 45 = reject. Weight required skills and qualifying questions heavily.
+Thresholds: 75+ = shortlist, 45-74 = maybe, below 45 = reject.
 
-Candidate: ${candidateName}
-Target Required Skills: ${targetSkills.join(', ')}
+Candidate: ${candidateName || 'Applicant'}
+${jobTitle ? `Job Title: ${jobTitle}` : ''}
+${jobDepartment ? `Department: ${jobDepartment}` : ''}
+${jobExperience ? `Required Experience: ${jobExperience}` : ''}
+Target Required Skills: ${targetSkills.join(', ') || 'Extract from JD'}
 
 JOB DESCRIPTION:
 ${jd}${qqBlock}
@@ -603,41 +427,19 @@ ${cvText}
 
 Return only the JSON object, nothing else.`
 
-  const raw = await callClaude(system, prompt, hasQQ ? 1200 : 800)
-
   try {
-    const clean = raw.replace(/```json|```/g, '').trim()
-    const parsed = JSON.parse(clean)
+    const raw = await callClaude(system, prompt, hasQQ ? 1200 : 800)
+    const stripped = raw.replace(/```json|```/g, '').trim()
+    const firstBrace = stripped.indexOf('{')
+    const lastBrace = stripped.lastIndexOf('}')
+    const jsonSlice = firstBrace !== -1 && lastBrace > firstBrace
+      ? stripped.slice(firstBrace, lastBrace + 1)
+      : stripped
 
-    const parsedQQ = hasQQ && Array.isArray(parsed.qualifyingResults)
-      ? parsed.qualifyingResults.map(r => ({
-          question:       r.question      || '',
-          dealbreaker:    !!r.dealbreaker,
-          inferredAnswer: r.inferredAnswer || 'Cannot determine',
-          confidence:     ['high','medium','low'].includes(r.confidence) ? r.confidence : 'low',
-          notes:          r.notes         || '',
-        }))
-      : qualifyingResults
-
-    return {
-      score:              Math.min(100, Math.max(0, parseInt(parsed.score) || 50)),
-      recommendation:     ['shortlist','maybe','reject'].includes(parsed.recommendation) ? parsed.recommendation : 'maybe',
-      strengths:          Array.isArray(parsed.strengths) ? parsed.strengths : [],
-      gaps:               Array.isArray(parsed.gaps) ? parsed.gaps : [],
-      summary:            parsed.summary || '',
-      experienceMatch:    Math.min(100, Math.max(0, parseInt(parsed.experienceMatch) || 50)),
-      skillsMatch:        Math.min(100, Math.max(0, parseInt(parsed.skillsMatch) || 50)),
-      educationMatch:     Math.min(100, Math.max(0, parseInt(parsed.educationMatch) || 50)),
-      qualifyingResults:  parsedQQ,
-    }
-  } catch {
-    return {
-      score: 50, recommendation: 'maybe',
-      strengths: ['Resume received — manual review recommended'],
-      gaps: ['Could not parse AI response'],
-      summary: 'AI screening encountered an issue. Please review manually.',
-      experienceMatch: 50, skillsMatch: 50, educationMatch: 50,
-      qualifyingResults: [],
-    }
+    const parsed = JSON.parse(jsonSlice)
+    return normalizeLLMScreeningResult(parsed, deterministicResult, hasQQ)
+  } catch (err) {
+    console.warn('Claude screening fallback to deterministic engine:', err?.message || err)
+    return deterministicResult
   }
 }

@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { useAuth } from '../lib/auth.jsx'
+import { isEmployeeSelfOnly, scopeEmployeesForUser } from '../lib/permissions.js'
 import {
   fetchEmployees, fetchTrainingModules, createEmployee, fetchCandidatesForTraining,
   createTrainingModule, uploadTrainingFile, updateEmployee,
@@ -41,7 +42,7 @@ const STATUS_COLORS = {
 
 // ─── ADD EMPLOYEE MODAL ───────────────────────────────────────
 
-function AddEmployeeModal({ companyId, companyName, onClose, onAdded }) {
+function AddEmployeeModal({ companyId, companyName, senderName, senderEmail, onClose, onAdded }) {
   const [mode, setMode]             = useState('candidate')
   const [candidates, setCandidates] = useState([])
   const [loadingC, setLoadingC]     = useState(false)
@@ -90,17 +91,24 @@ function AddEmployeeModal({ companyId, companyName, onClose, onAdded }) {
         company_id: companyId
       }, companyId)
 
+      let emailSent = false
+      let emailNote = ''
       try {
-        await sendEmployeeWelcomeEmail({
+        const mailRes = await sendEmployeeWelcomeEmail({
           employeeName: c.name,
           employeeEmail: c.email,
           employeeId: emp.emp_id || empId,
           password,
           role: selected.jobs?.title || 'Employee',
-          companyName: companyName || 'AM2PM Support'
+          companyName,
+          senderName,
+          senderEmail
         })
+        emailSent = !!mailRes?.sent
+        if (!emailSent) emailNote = mailRes?.reason || 'Opened email draft instead of automatic delivery.'
       } catch (mailErr) {
         console.warn('Welcome email error:', mailErr)
+        emailNote = mailErr?.message || 'Email delivery failed.'
       }
 
       onAdded(emp, {
@@ -108,7 +116,9 @@ function AddEmployeeModal({ companyId, companyName, onClose, onAdded }) {
         email: c.email,
         emp_id: emp.emp_id || empId,
         password,
-        role: selected.jobs?.title || 'Employee'
+        role: selected.jobs?.title || 'Employee',
+        emailSent,
+        emailNote
       })
       onClose()
     } catch (e) { setError(e.message); setSaving(false) }
@@ -136,18 +146,25 @@ function AddEmployeeModal({ companyId, companyName, onClose, onAdded }) {
         company_id: companyId
       }, companyId)
 
+      let emailSent = false
+      let emailNote = ''
       if (form.sendEmail) {
         try {
-          await sendEmployeeWelcomeEmail({
+          const mailRes = await sendEmployeeWelcomeEmail({
             employeeName: form.name.trim(),
             employeeEmail: form.email.trim(),
             employeeId: emp.emp_id || empId,
             password,
             role: form.profile.trim(),
-            companyName: companyName || 'AM2PM Support'
+            companyName,
+            senderName,
+            senderEmail
           })
+          emailSent = !!mailRes?.sent
+          if (!emailSent) emailNote = mailRes?.reason || 'Opened email draft instead of automatic delivery.'
         } catch (mailErr) {
           console.warn('Welcome email error:', mailErr)
+          emailNote = mailErr?.message || 'Email delivery failed.'
         }
       }
 
@@ -156,7 +173,10 @@ function AddEmployeeModal({ companyId, companyName, onClose, onAdded }) {
         email: form.email.trim(),
         emp_id: emp.emp_id || empId,
         password,
-        role: form.profile.trim()
+        role: form.profile.trim(),
+        emailSent,
+        emailNote,
+        emailRequested: !!form.sendEmail
       })
       onClose()
     } catch (e) { setError(e.message); setSaving(false) }
@@ -818,6 +838,7 @@ function AddContentModal({ employees, trainingTypes, setTrainingTypes, onClose, 
 
 export default function Training() {
   const { user } = useAuth()
+  const isPersonalView = isEmployeeSelfOnly(user)
   const [employees, setEmployees]       = useState([])
   const [modules, setModules]           = useState([])
   const [selectedEmp, setSelectedEmp]   = useState(null)
@@ -855,17 +876,23 @@ export default function Training() {
   }, [trainingTypes])
 
   useEffect(() => {
+    setLoading(true)
     Promise.all([fetchEmployees(user?.company_id), fetchTrainingModules(user?.company_id)])
       .then(([e, m]) => {
-        setEmployees(e || [])
+        const scopedEmps = scopeEmployeesForUser(e || [], user)
+        setEmployees(scopedEmps)
         setModules(m || [])
+
+        if (isPersonalView) {
+          setSelectedEmp(scopedEmps[0] || null)
+        }
         
-        // Fetch progress for each employee
-        if (e && e.length > 0) {
-          Promise.all(e.map(emp => fetchTrainingProgress(emp.id)))
+        // Fetch progress only for visible employee(s)
+        if (scopedEmps.length > 0) {
+          Promise.all(scopedEmps.map(emp => fetchTrainingProgress(emp.id)))
             .then(allProgress => {
               const initialCompleted = {}
-              e.forEach((emp, i) => {
+              scopedEmps.forEach((emp, i) => {
                 const list = allProgress[i] || []
                 const doneMap = {}
                 list.forEach(p => {
@@ -878,11 +905,13 @@ export default function Training() {
               setCompleted(initialCompleted)
             })
             .catch(console.error)
+        } else {
+          setCompleted({})
         }
       })
       .catch(console.error)
       .finally(() => setLoading(false))
-  }, [user?.company_id])
+  }, [user?.id, user?.email, user?.role, user?.company_id, isPersonalView])
 
   function handleAdded(emp, creds) {
     setEmployees(prev => [emp, ...prev])
@@ -1007,12 +1036,19 @@ export default function Training() {
   }, 0)
   const avgProgress = totalTrainees > 0 ? Math.round(totalProgressSum / totalTrainees) : 0
 
-  const stats = [
-    { label: 'Employees in training', value: totalTrainees, subtext: 'Total active trainees', color: '#4F46E5', bg: '#EEF2FF', icon: Users },
-    { label: 'Completed trainings', value: completedTrainees, subtext: 'This month', color: '#10B981', bg: '#ECFDF5', icon: CheckSquare },
-    { label: 'Pending trainings', value: pendingTrainees, subtext: 'This month', color: '#2563EB', bg: '#EFF6FF', icon: Clock },
-    { label: 'Average progress', value: `${avgProgress}%`, subtext: 'Across all trainees', color: '#7C3AED', bg: '#F5F3FF', icon: Award }
-  ]
+  const stats = isPersonalView
+    ? [
+        { label: 'Assigned modules', value: empMods.length, subtext: 'Your training plan', color: '#4F46E5', bg: '#EEF2FF', icon: BookOpen },
+        { label: 'Completed modules', value: completedCount, subtext: 'Finished so far', color: '#10B981', bg: '#ECFDF5', icon: CheckSquare },
+        { label: 'Pending modules', value: Math.max(0, empMods.length - completedCount), subtext: 'Remaining to complete', color: '#2563EB', bg: '#EFF6FF', icon: Clock },
+        { label: 'My progress', value: `${progress}%`, subtext: 'Your completion rate', color: '#7C3AED', bg: '#F5F3FF', icon: Award }
+      ]
+    : [
+        { label: 'Employees in training', value: totalTrainees, subtext: 'Total active trainees', color: '#4F46E5', bg: '#EEF2FF', icon: Users },
+        { label: 'Completed trainings', value: completedTrainees, subtext: 'This month', color: '#10B981', bg: '#ECFDF5', icon: CheckSquare },
+        { label: 'Pending trainings', value: pendingTrainees, subtext: 'This month', color: '#2563EB', bg: '#EFF6FF', icon: Clock },
+        { label: 'Average progress', value: `${avgProgress}%`, subtext: 'Across all trainees', color: '#7C3AED', bg: '#F5F3FF', icon: Award }
+      ]
 
   // Filter trainees based on activeTab and searchTerm
   const filteredEmployees = employees.filter(emp => {
@@ -1034,6 +1070,13 @@ export default function Training() {
 
   // Filter modules based on activeContentCategory and searchTerm
   const filteredModules = modules.filter(mod => {
+    // In personal view, never show modules explicitly assigned only to other employees
+    if (isPersonalView && mod.profile_tags?.some(t => t.startsWith('emp:'))) {
+      if (!selectedEmp || !mod.profile_tags.includes(`emp:${selectedEmp.id}`)) {
+        return false
+      }
+    }
+
     // Search filter
     const matchesSearch = !searchTerm || 
       mod.title?.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -1055,6 +1098,8 @@ export default function Training() {
         <AddEmployeeModal 
           companyId={user?.company_id} 
           companyName={user?.company_name} 
+          senderName={user?.name}
+          senderEmail={user?.email}
           onClose={() => setShowAddEmp(false)} 
           onAdded={handleAdded}
         />
@@ -1072,17 +1117,25 @@ export default function Training() {
       {/* Page Header */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24, flexWrap: 'wrap', gap: 16 }}>
         <div>
-          <h1 style={{ fontSize: 24, fontWeight: 700, color: 'var(--text-1)', marginBottom: 2 }}>Training</h1>
-          <p style={{ color: 'var(--text-3)', fontSize: 13 }}>Onboarding and training management for new employees.</p>
+          <h1 style={{ fontSize: 24, fontWeight: 700, color: 'var(--text-1)', marginBottom: 2 }}>
+            {isPersonalView ? 'My Training' : 'Training'}
+          </h1>
+          <p style={{ color: 'var(--text-3)', fontSize: 13 }}>
+            {isPersonalView
+              ? 'Complete your assigned training modules and track your personal progress.'
+              : 'Onboarding and training management for new employees.'}
+          </p>
         </div>
-        <div style={{ display: 'flex', gap: 12 }}>
-          <button className="btn btn-secondary" onClick={() => setShowAddContent(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 38 }}>
-            <Plus size={14}/> Add Training Content
-          </button>
-          <button className="btn btn-primary" onClick={() => setShowAddEmp(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 38 }}>
-            <UserPlus size={14}/> Add Employee
-          </button>
-        </div>
+        {!isPersonalView && (
+          <div style={{ display: 'flex', gap: 12 }}>
+            <button className="btn btn-secondary" onClick={() => setShowAddContent(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 38 }}>
+              <Plus size={14}/> Add Training Content
+            </button>
+            <button className="btn btn-primary" onClick={() => setShowAddEmp(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 38 }}>
+              <UserPlus size={14}/> Add Employee
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Credentials Banner if employee recently added */}
@@ -1093,8 +1146,14 @@ export default function Training() {
               <div style={{ fontSize: 14, fontWeight: 700, color: '#166534', display: 'flex', alignItems: 'center', gap: 7, marginBottom: 4 }}>
                 <CheckCircle size={18} color="#16a34a" /> Agent Account Provisioned — {lastCredentials.name}
               </div>
-              <div style={{ fontSize: 12, color: '#15803D', marginBottom: 10 }}>
-                Login ID and password have been registered. Automated credentials email sent to <strong>{lastCredentials.email}</strong>.
+              <div style={{ fontSize: 12, color: lastCredentials.emailSent ? '#15803D' : '#B45309', marginBottom: 10 }}>
+                {lastCredentials.emailSent ? (
+                  <>Login ID and password have been registered. Automated credentials email sent to <strong>{lastCredentials.email}</strong>.</>
+                ) : lastCredentials.emailRequested === false ? (
+                  <>Login ID and password have been registered for <strong>{lastCredentials.email}</strong>. Copy the credentials below to share manually.</>
+                ) : (
+                  <>Login ID and password registered, but automated email was <strong>not</strong> delivered ({lastCredentials.emailNote || 'configure RESEND_API_KEY in Vercel'}). Copy and share the credentials below manually.</>
+                )}
               </div>
               <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13, background: '#FFFFFF', padding: '10px 14px', borderRadius: 10, border: '1px solid #BBF7D0' }}>
                 <div>
@@ -1178,13 +1237,19 @@ export default function Training() {
         
         {/* Left tabs inside select bar */}
         <div style={{ display: 'flex', gap: 4, background: '#EFF1F5', padding: 4, borderRadius: 10, width: 'fit-content' }}>
-          {[
-            ['all', 'All Trainees'],
-            ['in_progress', 'In Progress'],
-            ['completed', 'Completed'],
-            ['overdue', 'Overdue'],
-            ['training_contents', 'Training Contents']
-          ].map(([tab, label]) => (
+          {(isPersonalView
+            ? [
+                ['all', 'My Training'],
+                ['training_contents', 'Training Library']
+              ]
+            : [
+                ['all', 'All Trainees'],
+                ['in_progress', 'In Progress'],
+                ['completed', 'Completed'],
+                ['overdue', 'Overdue'],
+                ['training_contents', 'Training Contents']
+              ]
+          ).map(([tab, label]) => (
             <button
               key={tab}
               onClick={() => setActiveTab(tab)}
@@ -1208,44 +1273,48 @@ export default function Training() {
         </div>
 
         {/* Right Search Input & Filters */}
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flex: 1, justifyContent: 'flex-end', minWidth: 280 }}>
-          <div style={{ position: 'relative', width: '100%', maxWidth: 260 }}>
-            <Search size={15} color="var(--text-3)" style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)' }} />
-            <input
-              type="text"
-              placeholder="Search employee, role, or course..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              style={{
-                paddingLeft: 34,
+        {(!isPersonalView || activeTab === 'training_contents') && (
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flex: 1, justifyContent: 'flex-end', minWidth: 280 }}>
+            <div style={{ position: 'relative', width: '100%', maxWidth: 260 }}>
+              <Search size={15} color="var(--text-3)" style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)' }} />
+              <input
+                type="text"
+                placeholder={isPersonalView ? 'Search training modules...' : 'Search employee, role, or course...'}
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                style={{
+                  paddingLeft: 34,
+                  height: 38,
+                  fontSize: 13,
+                  borderRadius: 8,
+                  border: '1px solid var(--border)',
+                  background: '#FFF',
+                  outline: 'none',
+                  width: '100%',
+                  boxShadow: 'none'
+                }}
+              />
+            </div>
+            {!isPersonalView && (
+              <button style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
                 height: 38,
-                fontSize: 13,
+                padding: '0 14px',
                 borderRadius: 8,
-                border: '1px solid var(--border)',
                 background: '#FFF',
-                outline: 'none',
-                width: '100%',
-                boxShadow: 'none'
-              }}
-            />
+                border: '1px solid var(--border)',
+                color: 'var(--text-2)',
+                fontWeight: 600,
+                fontSize: 13,
+                cursor: 'pointer'
+              }}>
+                <Filter size={14} /> Filters
+              </button>
+            )}
           </div>
-          <button style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 6,
-            height: 38,
-            padding: '0 14px',
-            borderRadius: 8,
-            background: '#FFF',
-            border: '1px solid var(--border)',
-            color: 'var(--text-2)',
-            fontWeight: 600,
-            fontSize: 13,
-            cursor: 'pointer'
-          }}>
-            <Filter size={14} /> Filters
-          </button>
-        </div>
+        )}
 
       </div>
 
@@ -1406,13 +1475,13 @@ export default function Training() {
                                   background: '#EFF6FF',
                                   color: '#2563EB'
                                 }}>
-                                  Assigned: {
-                                    mod.profile_tags
-                                      .filter(t => t.startsWith('emp:'))
-                                      .map(t => t.replace('emp:', ''))
-                                      .map(id => employees.find(e => e.id === id)?.name || 'Unknown')
-                                      .join(', ')
-                                  }
+                                  {isPersonalView
+                                    ? 'Assigned to you'
+                                    : `Assigned: ${mod.profile_tags
+                                        .filter(t => t.startsWith('emp:'))
+                                        .map(t => t.replace('emp:', ''))
+                                        .map(id => employees.find(e => e.id === id)?.name || 'Unknown')
+                                        .join(', ')}`}
                                 </span>
                               )}
                             </div>
@@ -1493,32 +1562,36 @@ export default function Training() {
             </div>
 
             <h2 style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-1)', marginBottom: 8 }}>
-              No employees in training yet
+              {isPersonalView ? 'No training profile found yet' : 'No employees in training yet'}
             </h2>
             <p style={{ color: 'var(--text-3)', fontSize: 13, lineHeight: 1.6, maxWidth: 420, margin: '0 auto 24px' }}>
-              Transfer hired candidates from the Hiring tab or add employees directly to get started.
+              {isPersonalView
+                ? 'Your personal training modules have not been assigned yet. Please check back soon or contact your HR team.'
+                : 'Transfer hired candidates from the Hiring tab or add employees directly to get started.'}
             </p>
 
-            <button
-              onClick={() => setShowAddEmp(true)}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                height: 38,
-                padding: '0 16px',
-                borderRadius: 8,
-                background: '#4F46E5',
-                color: '#FFF',
-                border: 'none',
-                fontWeight: 600,
-                fontSize: 13,
-                cursor: 'pointer',
-                margin: '0 auto'
-              }}
-            >
-              <UserPlus size={14} /> Add First Employee
-            </button>
+            {!isPersonalView && (
+              <button
+                onClick={() => setShowAddEmp(true)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  height: 38,
+                  padding: '0 16px',
+                  borderRadius: 8,
+                  background: '#4F46E5',
+                  color: '#FFF',
+                  border: 'none',
+                  fontWeight: 600,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                  margin: '0 auto'
+                }}
+              >
+                <UserPlus size={14} /> Add First Employee
+              </button>
+            )}
           </div>
 
           {/* Bottom Grid widgets */}
@@ -1598,47 +1671,49 @@ export default function Training() {
 
       ) : (
         
-        // Split Trainee details view when employees exist
-        <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: 20 }}>
+        // Split Trainee details view (management) or single personal view (employee)
+        <div style={isPersonalView ? { display: 'grid', gridTemplateColumns: '1fr', maxWidth: 880, gap: 20 } : { display: 'grid', gridTemplateColumns: '260px 1fr', gap: 20 }}>
           
-          {/* Left panel: Trainee selection list */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {filteredEmployees.map(emp => {
-              const mlist = getModsForEmp(emp)
-              const empDone = completedMods[emp.id] || {}
-              const doneCount = mlist.filter(m => empDone[m.id]).length
-              const pct   = mlist.length ? Math.round((doneCount / mlist.length) * 100) : 0
-              const ttype = trainingTypes.find(t => t.value === (emp.training_type || 'general'))
-              const isSelected = selectedEmp?.id === emp.id
+          {/* Left panel: Trainee selection list (Management only) */}
+          {!isPersonalView && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {filteredEmployees.map(emp => {
+                const mlist = getModsForEmp(emp)
+                const empDone = completedMods[emp.id] || {}
+                const doneCount = mlist.filter(m => empDone[m.id]).length
+                const pct   = mlist.length ? Math.round((doneCount / mlist.length) * 100) : 0
+                const ttype = trainingTypes.find(t => t.value === (emp.training_type || 'general'))
+                const isSelected = selectedEmp?.id === emp.id
 
-              return (
-                <div
-                  key={emp.id}
-                  onClick={() => selectEmp(emp)}
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: 12,
-                    background: '#FFF',
-                    border: isSelected ? '1.5px solid #4F46E5' : '1px solid var(--border)',
-                    cursor: 'pointer',
-                    boxShadow: '0 4px 18px rgba(0,0,0,0.01)',
-                    transition: 'all 0.2s'
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <div className="avatar" style={{ width: 34, height: 34, fontSize: 11, background: '#EEF2FF', color: '#4F46E5', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      {emp.name?.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase()}
+                return (
+                  <div
+                    key={emp.id}
+                    onClick={() => selectEmp(emp)}
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: 12,
+                      background: '#FFF',
+                      border: isSelected ? '1.5px solid #4F46E5' : '1px solid var(--border)',
+                      cursor: 'pointer',
+                      boxShadow: '0 4px 18px rgba(0,0,0,0.01)',
+                      transition: 'all 0.2s'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <div className="avatar" style={{ width: 34, height: 34, fontSize: 11, background: '#EEF2FF', color: '#4F46E5', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                        {emp.name?.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase()}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-1)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{emp.name}</div>
+                        <div style={{ fontSize: 10, color: 'var(--text-3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 1 }}>{ttype?.label || 'General'}</div>
+                      </div>
+                      <span style={{ fontSize: 12, fontWeight: 800, color: pct === 100 ? '#10B981' : '#4F46E5' }}>{pct}%</span>
                     </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-1)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{emp.name}</div>
-                      <div style={{ fontSize: 10, color: 'var(--text-3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 1 }}>{ttype?.label || 'General'}</div>
-                    </div>
-                    <span style={{ fontSize: 12, fontWeight: 800, color: pct === 100 ? '#10B981' : '#4F46E5' }}>{pct}%</span>
                   </div>
-                </div>
-              )
-            })}
-          </div>
+                )
+              })}
+            </div>
+          )}
 
           {/* Right panel: Active checklist / quiz detail block */}
           {selectedEmp && (
@@ -1646,7 +1721,7 @@ export default function Training() {
               
               {/* Profile banner card */}
               <div className="card" style={{ padding: 20, borderRadius: 16, border: '1px solid var(--border)', background: '#FFF' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 12 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 12, flexWrap: 'wrap' }}>
                   <div className="avatar" style={{ width: 44, height: 44, fontSize: 14, background: '#EEF2FF', color: '#4F46E5', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700 }}>
                     {selectedEmp.name?.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase()}
                   </div>
@@ -1656,29 +1731,35 @@ export default function Training() {
                     <p style={{ fontSize: 11, color: 'var(--text-3)' }}>{selectedEmp.email}</p>
                   </div>
                   
-                  {/* Category switcher */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: 12, color: 'var(--text-3)' }}>Training Category:</span>
-                    <div style={{ position: 'relative', width: 180 }}>
-                      <select
-                        value={selectedEmp.training_type || 'general'}
-                        onChange={(e) => changeTrainingType(e.target.value)}
-                        style={{ height: 32, fontSize: 12, borderRadius: 8, paddingLeft: 8, paddingRight: 24, appearance: 'none', cursor: 'pointer' }}
-                        disabled={updatingType}
-                      >
-                        {trainingTypes.map(t => (
-                          <option key={t.value} value={t.value}>{t.label}</option>
-                        ))}
-                      </select>
-                      <ChevronDown size={12} color="var(--text-3)" style={{ position: 'absolute', right: 8, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }} />
+                  {/* Category switcher (management) or badge (personal) */}
+                  {isPersonalView ? (
+                    <span style={{ fontSize: 12, fontWeight: 600, color: '#4F46E5', background: '#EEF2FF', padding: '5px 12px', borderRadius: 99 }}>
+                      {trainingTypes.find(t => t.value === (selectedEmp.training_type || 'general'))?.label || 'General Onboarding'}
+                    </span>
+                  ) : (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ fontSize: 12, color: 'var(--text-3)' }}>Training Category:</span>
+                      <div style={{ position: 'relative', width: 180 }}>
+                        <select
+                          value={selectedEmp.training_type || 'general'}
+                          onChange={(e) => changeTrainingType(e.target.value)}
+                          style={{ height: 32, fontSize: 12, borderRadius: 8, paddingLeft: 8, paddingRight: 24, appearance: 'none', cursor: 'pointer' }}
+                          disabled={updatingType}
+                        >
+                          {trainingTypes.map(t => (
+                            <option key={t.value} value={t.value}>{t.label}</option>
+                          ))}
+                        </select>
+                        <ChevronDown size={12} color="var(--text-3)" style={{ position: 'absolute', right: 8, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }} />
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
 
                 {/* Progress bar */}
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, fontWeight: 600, color: 'var(--text-2)', marginBottom: 6 }}>
-                    <span>Onboarding progress</span>
+                    <span>Training progress</span>
                     <span style={{ color: progress === 100 ? '#10B981' : '#4F46E5' }}>{progress}%</span>
                   </div>
                   <div style={{ height: 6, background: '#F3F4F6', borderRadius: 99, overflow: 'hidden' }}>
@@ -1829,14 +1910,20 @@ export default function Training() {
                       
                       {passed ? (
                         <div style={{ marginTop: 12, borderTop: '1px solid rgba(79,70,229,0.15)', paddingTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span style={{ fontSize: 12, color: 'var(--text-3)' }}>Manager Action:</span>
-                          <button
-                            className="btn btn-primary btn-sm"
-                            onClick={() => setMgrApproved(prev => ({ ...prev, [selectedEmp.id]: true }))}
-                            disabled={mgrApproved[selectedEmp.id]}
-                          >
-                            {mgrApproved[selectedEmp.id] ? 'Approved ✓' : 'Approve & Mark Ready'}
-                          </button>
+                          <span style={{ fontSize: 12, color: 'var(--text-3)' }}>Manager Approval:</span>
+                          {isPersonalView ? (
+                            <span style={{ fontSize: 12, fontWeight: 600, color: mgrApproved[selectedEmp.id] ? '#10B981' : '#D97706' }}>
+                              {mgrApproved[selectedEmp.id] ? 'Approved ✓' : 'Pending manager approval'}
+                            </span>
+                          ) : (
+                            <button
+                              className="btn btn-primary btn-sm"
+                              onClick={() => setMgrApproved(prev => ({ ...prev, [selectedEmp.id]: true }))}
+                              disabled={mgrApproved[selectedEmp.id]}
+                            >
+                              {mgrApproved[selectedEmp.id] ? 'Approved ✓' : 'Approve & Mark Ready'}
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <button className="btn btn-secondary btn-sm" style={{ marginTop: 10 }} onClick={() => { setQuizStarted(false); setSubmitted(false); setAnswers({}) }}>

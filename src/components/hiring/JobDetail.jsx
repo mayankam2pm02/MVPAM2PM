@@ -6,7 +6,7 @@ import { screenResume, generateJD, generateJobCriteria } from '../../lib/claude.
 import { extractText, nameFromFile } from '../../lib/fileExtract.js'
 import { sendConsentEmail, sendInterviewEmail, sendOfferEmail, sendEmployeeWelcomeEmail } from '../../lib/resend.js'
 import { sendWhatsAppMessage } from '../../lib/twilio.js'
-import { extractCandidateEmail, buildEmailDraft, getCleanCandidateEmail, makePlaceholderEmail } from '../../lib/emailUtils.js'
+import { extractCandidateEmail, buildEmailDraft, getCleanCandidateEmail, makePlaceholderEmail, resolveSenderName } from '../../lib/emailUtils.js'
 import { cleanCandidateName, getCleanCandidateName } from '../../lib/nameUtils.js'
 import { ChevronLeft, Upload, Sparkles, Mail, Calendar, CheckCircle, XCircle, FileText, Loader, Send, Star, X, Pencil, RefreshCw, Phone, MessageCircle, Video, GraduationCap, ChevronDown, Download, AlertTriangle, Plus, Trash2, Search, SlidersHorizontal } from 'lucide-react'
 
@@ -194,7 +194,8 @@ export default function JobDetail() {
     setScreening(s => ({ ...s, [app.id]: true }))
     try {
       let questionsToUse = job.qualifying_questions || []
-      if (!questionsToUse.length && job.jd) {
+      let skillsToUse = job.skills || []
+      if ((!questionsToUse.length || !(Array.isArray(skillsToUse) ? skillsToUse.length : String(skillsToUse).trim())) && job.jd) {
         try {
           const crit = await generateJobCriteria({
             title: job.title,
@@ -203,8 +204,11 @@ export default function JobDetail() {
             skills: job.skills,
             experience: job.experience
           })
-          if (crit?.qualifyingQuestions?.length) {
+          if (!questionsToUse.length && crit?.qualifyingQuestions?.length) {
             questionsToUse = crit.qualifyingQuestions
+          }
+          if (!(Array.isArray(skillsToUse) ? skillsToUse.length : String(skillsToUse).trim()) && crit?.requiredSkills?.length) {
+            skillsToUse = crit.requiredSkills
           }
         } catch (critErr) {
           console.warn('Auto criteria note:', critErr.message)
@@ -216,7 +220,10 @@ export default function JobDetail() {
         jd: job.jd,
         candidateName: app.candidates.name,
         qualifyingQuestions: questionsToUse,
-        requiredSkills: job.skills || []
+        requiredSkills: skillsToUse,
+        jobTitle: job.title,
+        jobDepartment: job.department,
+        jobExperience: job.experience
       })
       const updated = await updateApplication(app.id, {
         screen_score: r.score,
@@ -237,21 +244,28 @@ export default function JobDetail() {
   }
 
   async function screenAll() {
-    for (const app of apps.filter(a => !a.screen_score)) await screenOne(app)
+    for (const app of apps.filter(a => a.screen_score == null)) await screenOne(app)
   }
 
   async function sendConsent(app) {
+    setError('')
     try {
-      await sendConsentEmail({
+      const mailRes = await sendConsentEmail({
         candidateName: getCleanCandidateName(app.candidates),
         candidateEmail: getCleanCandidateEmail(app.candidates) || app.candidates?.email,
         jobTitle: job.title,
         jobLocation: job.location,
         salary: job.salary,
-        consentToken: app.consent_token
+        consentToken: app.consent_token,
+        senderName: user?.name,
+        senderEmail: user?.email,
+        companyName: user?.company_name
       })
       const updated = await updateApplication(app.id, { consent_status: 'pending', consent_sent_at: new Date().toISOString(), status: 'consent_sent' })
       setApps(prev => prev.map(a => a.id === app.id ? updated : a))
+      if (!mailRes?.sent) {
+        setError(mailRes?.reason || 'Email was not sent automatically — opened draft in your mail app. Configure RESEND_API_KEY in Vercel to send emails directly.')
+      }
     } catch (e) { setError('Email failed: ' + e.message) }
   }
 
@@ -261,7 +275,8 @@ export default function JobDetail() {
       return
     }
     const appUrl = import.meta.env.VITE_APP_URL || window.location.origin
-    const company = import.meta.env.VITE_COMPANY_NAME || 'Mr. Manager'
+    const senderDisplay = resolveSenderName({ senderName: user?.name, senderEmail: user?.email, fallbackName: user?.company_name || 'Hiring Team' })
+    const company = user?.company_name || (import.meta.env.VITE_COMPANY_NAME && !/^mr\.?\s*manager/i.test(import.meta.env.VITE_COMPANY_NAME) ? import.meta.env.VITE_COMPANY_NAME : '') || senderDisplay
     const acceptUrl = `${appUrl}/consent?token=${app.consent_token}&action=accept`
     const declineUrl = `${appUrl}/consent?token=${app.consent_token}&action=decline`
     const candName = getCleanCandidateName(app.candidates)
@@ -279,7 +294,7 @@ Option 2: No, not right now (Decline):
 ${declineUrl}
 
 Best regards,
-The ${company} Hiring Team`
+${senderDisplay}`
 
     try {
       await sendWhatsAppMessage({ to: app.candidates.phone, body })
@@ -293,15 +308,22 @@ The ${company} Hiring Team`
   async function scheduleInterview(app) {
     const d = prompt('Enter interview date & time (e.g. 15 Jan 2025, 2:00 PM):')
     if (!d) return
+    setError('')
     try {
-      await sendInterviewEmail({
+      const mailRes = await sendInterviewEmail({
         candidateName: getCleanCandidateName(app.candidates),
         candidateEmail: getCleanCandidateEmail(app.candidates) || app.candidates?.email,
         jobTitle: job.title,
-        interviewDate: d
+        interviewDate: d,
+        senderName: user?.name,
+        senderEmail: user?.email,
+        companyName: user?.company_name
       })
       const updated = await updateApplication(app.id, { interview_date: d, status: 'interview_scheduled', interview_scheduled_at: new Date().toISOString() })
       setApps(prev => prev.map(a => a.id === app.id ? updated : a))
+      if (!mailRes?.sent) {
+        setError(mailRes?.reason || 'Interview email was not sent automatically — opened draft in your mail app.')
+      }
     } catch (e) { setError(e.message) }
   }
 
@@ -365,18 +387,32 @@ The ${company} Hiring Team`
       let emailNote = ''
       if (isRealEmail) {
         try {
-          await sendOfferEmail({ candidateName: candName, candidateEmail: candEmail, jobTitle: job.title, salary: job.salary })
-          await sendEmployeeWelcomeEmail({
+          const offerRes = await sendOfferEmail({
+            candidateName: candName,
+            candidateEmail: candEmail,
+            jobTitle: job.title,
+            salary: job.salary,
+            senderName: user?.name,
+            senderEmail: user?.email,
+            companyName: user?.company_name
+          })
+          const welcomeRes = await sendEmployeeWelcomeEmail({
             employeeName: candName,
             employeeEmail: candEmail,
             employeeId: empId,
             password,
             role: job.title,
-            companyName: user?.company_name || 'AM2PM Support'
+            companyName: user?.company_name,
+            senderName: user?.name,
+            senderEmail: user?.email
           })
-          emailNote = '\nOffer letter and agent login credentials sent to candidate email.'
-        } catch {
-          emailNote = '\nEmail notification could not be sent (check email config).'
+          if (offerRes?.sent && welcomeRes?.sent) {
+            emailNote = '\nOffer letter and agent login credentials sent to candidate email.'
+          } else {
+            emailNote = `\n⚠️ Automated email was not delivered (${welcomeRes?.reason || offerRes?.reason || 'opened mail draft instead'}). Please share the credentials above manually.`
+          }
+        } catch (mailErr) {
+          emailNote = `\n⚠️ Email failed: ${mailErr?.message || 'check email configuration'}. Please share the credentials above manually.`
         }
       }
 
@@ -449,7 +485,14 @@ The ${company} Hiring Team`
   function openEmailComposer(candidate, jobTitle, type = 'hiring') {
     const recipientEmail = getCleanCandidateEmail(candidate)
     const recipientName  = getCleanCandidateName(candidate)
-    const draft = buildEmailDraft({ type, recipientEmail, name: recipientName, jobTitle })
+    const draft = buildEmailDraft({
+      type,
+      recipientEmail,
+      name: recipientName,
+      jobTitle,
+      senderName: user?.name,
+      senderEmail: user?.email,
+    })
     const mailtoUrl = `mailto:${encodeURIComponent(draft.to)}?subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`
     const gmailUrl = `https://mail.google.com/mail/?view=cm&to=${encodeURIComponent(draft.to)}&su=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`
     const outlookUrl = `https://outlook.live.com/mail/0/deeplink/compose?to=${encodeURIComponent(draft.to)}&subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`
@@ -578,7 +621,7 @@ The ${company} Hiring Team`
               <>
                 <button className="btn btn-ghost btn-sm" onClick={downloadJD}><Download size={13} /> Download JD</button>
                 <button className="btn btn-secondary btn-sm" onClick={() => setShowUpload(true)}><Upload size={13} /> Upload CV</button>
-                {apps.some(a => a.candidates?.cv_text && !a.screen_score) &&
+                {apps.some(a => a.candidates?.cv_text && a.screen_score == null) &&
                   <button className="btn btn-primary btn-sm" onClick={screenAll}><Sparkles size={13} /> Screen all</button>}
               </>
             )}
@@ -792,9 +835,9 @@ The ${company} Hiring Team`
                   {/* AI score */}
                   {screening[app.id]
                     ? <span style={{ fontSize: 12, color: 'var(--text-3)', display: 'flex', alignItems: 'center', gap: 6 }}><Loader size={14} style={{ animation: 'spin 1s linear infinite' }} /> Screening…</span>
-                    : app.screen_score
+                    : app.screen_score != null
                       ? <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <div style={{ width: 40, height: 40, borderRadius: '50%', border: `2.5px solid ${app.screen_score >= 75 ? 'var(--success)' : app.screen_score >= 50 ? 'var(--warning)' : 'var(--danger)'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, fontWeight: 800, color: app.screen_score >= 75 ? 'var(--success)' : app.screen_score >= 50 ? 'var(--warning)' : 'var(--danger)' }}>{app.screen_score}</div>
+                          <div style={{ width: 40, height: 40, borderRadius: '50%', border: `2.5px solid ${app.screen_score >= 75 ? 'var(--success)' : app.screen_score >= 45 ? 'var(--warning)' : 'var(--danger)'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, fontWeight: 800, color: app.screen_score >= 75 ? 'var(--success)' : app.screen_score >= 45 ? 'var(--warning)' : 'var(--danger)' }}>{app.screen_score}</div>
                           <span className={`badge badge-${recColor[app.screen_recommendation] || 'gray'}`}>{app.screen_recommendation}</span>
                         </div>
                       : <button className="btn btn-secondary btn-sm" onClick={() => screenOne(app)}><Sparkles size={12} /> Screen</button>
@@ -852,7 +895,7 @@ The ${company} Hiring Team`
                   <span style={{ width: 1, height: 20, background: 'var(--border)', margin: '0 4px', flexShrink: 0 }} />
 
                   {/* Screening details */}
-                  {app.screen_score && (
+                  {app.screen_score != null && (
                     <button className="btn btn-ghost btn-sm" onClick={() => setExpanded(expandedApp === app.id ? null : app.id)} title="View screening details">
                       <FileText size={13} /> Details
                     </button>
@@ -934,7 +977,7 @@ The ${company} Hiring Team`
                   )}
                 </div>
 
-                {expandedApp === app.id && app.screen_score && (
+                {expandedApp === app.id && app.screen_score != null && (
                   <div style={{ marginTop: 14, padding: '1rem', background: 'var(--surface-2)', borderRadius: 8, borderTop: '1px solid var(--border)' }}>
                     <p style={{ fontSize: 13, color: 'var(--text-2)', fontStyle: 'italic', marginBottom: 12 }}>{app.screen_summary}</p>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 12 }}>

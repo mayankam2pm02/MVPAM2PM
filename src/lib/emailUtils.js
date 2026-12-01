@@ -168,9 +168,121 @@ export function getCleanCandidateEmail(candidate) {
   return ''
 }
 
-export function buildEmailDraft({ type = 'interview', recipientEmail, name, jobTitle, context }) {
+let currentEmailSender = { name: '', email: '', companyName: '' }
+
+const GENERIC_SENDER_NAMES = new Set([
+  'user',
+  'mr. manager',
+  'mr manager',
+  'mr. manager team',
+  'mr manager team',
+  "am2pm's mr. manager",
+  "am2pm's mr.manager",
+])
+
+export function setCurrentEmailSender(sender) {
+  if (!sender) {
+    currentEmailSender = { name: '', email: '', companyName: '' }
+    return
+  }
+  currentEmailSender = {
+    name: (sender.name || '').trim(),
+    email: (sender.email || '').trim(),
+    companyName: (sender.companyName || sender.company_name || '').trim(),
+  }
+}
+
+export function getCurrentEmailSender() {
+  return { ...currentEmailSender }
+}
+
+const UPPERCASE_TOKENS = new Set(['hr', 'it', 'qa', 'pr', 'vp', 'ceo', 'cto', 'cfo', 'coo', 'ops', 'bd', 'crm'])
+
+/**
+ * Derives a human-readable sender name from an email address.
+ * e.g. "priya.sharma@acme.com" -> "Priya Sharma", "rahul_verma23@gmail.com" -> "Rahul Verma".
+ */
+export function formatNameFromEmail(email) {
+  if (!email || typeof email !== 'string') return ''
+  const cleaned = email.trim().replace(/^mailto:\s*/i, '').replace(/^<|>$/g, '')
+  const localPart = cleaned.includes('@') ? cleaned.split('@')[0] : cleaned
+  if (!localPart) return ''
+
+  const rawTokens = localPart
+    .split(/[._\-+]+/)
+    .map(t => t.trim())
+    .filter(Boolean)
+
+  if (rawTokens.length === 0) return ''
+
+  const formatted = rawTokens
+    .map(token => {
+      // Strip trailing digits when preceded by at least 3 letters (e.g. "sujaydey0023" -> "sujaydey")
+      const stripped = /^[a-zA-Z]{3,}\d+$/.test(token) ? token.replace(/\d+$/, '') : token
+      return stripped
+    })
+    .filter(token => !/^\d+$/.test(token) || rawTokens.every(t => /^\d+$/.test(t)))
+    .map(token => {
+      const lower = token.toLowerCase()
+      if (UPPERCASE_TOKENS.has(lower)) return lower.toUpperCase()
+      return lower.charAt(0).toUpperCase() + lower.slice(1)
+    })
+
+  return formatted.join(' ').trim()
+}
+
+/**
+ * Resolves the display name to use when sending an email.
+ * Prefers the sender's profile name (cleaning role suffixes or email-like strings),
+ * then derives a name from the sending email address, and finally uses fallbackName.
+ * Never returns "Mr. Manager".
+ */
+export function resolveSenderName({ senderName, senderEmail, fallbackName = '' } = {}) {
+  const effectiveName = (senderName || currentEmailSender.name || '').trim()
+  const effectiveEmail = (senderEmail || currentEmailSender.email || '').trim()
+
+  if (effectiveName) {
+    // Remove trailing parenthetical role badges like "(Super Admin)"
+    const withoutRoleBadge = effectiveName
+      .replace(/\s*\((?:super\s*admin|client\s*admin|admin|hr|manager|employee|user)\)\s*$/i, '')
+      .trim()
+
+    if (withoutRoleBadge && !GENERIC_SENDER_NAMES.has(withoutRoleBadge.toLowerCase())) {
+      if (withoutRoleBadge.includes('@')) {
+        const fromAddr = formatNameFromEmail(withoutRoleBadge)
+        if (fromAddr) return fromAddr
+      }
+      // If name is identical to the raw email local-part (e.g. "priya.sharma" or "rahul_verma"),
+      // format it into a proper display name.
+      const emailLocal = effectiveEmail.includes('@') ? effectiveEmail.split('@')[0] : ''
+      if (
+        (emailLocal && withoutRoleBadge.toLowerCase() === emailLocal.toLowerCase()) ||
+        /^[a-z0-9]+[._\-+][a-z0-9._\-+]+$/i.test(withoutRoleBadge)
+      ) {
+        const fromLocal = formatNameFromEmail(withoutRoleBadge)
+        if (fromLocal) return fromLocal
+      }
+      return withoutRoleBadge
+    }
+  }
+
+  if (effectiveEmail) {
+    const fromEmail = formatNameFromEmail(effectiveEmail)
+    if (fromEmail) return fromEmail
+  }
+
+  const cleanFallback = (fallbackName || currentEmailSender.companyName || '').trim()
+  if (cleanFallback && !GENERIC_SENDER_NAMES.has(cleanFallback.toLowerCase())) {
+    return cleanFallback
+  }
+
+  return 'Hiring Team'
+}
+
+export function buildEmailDraft({ type = 'interview', recipientEmail, name, jobTitle, senderName, senderEmail, context }) {
   const recipientName = name || 'there'
   const safeJobTitle = jobTitle || 'the role'
+  const signOff = resolveSenderName({ senderName, senderEmail, fallbackName: 'Hiring Team' })
   const baseBody = [
     `Hi ${recipientName},`,
     '',
@@ -181,7 +293,7 @@ export function buildEmailDraft({ type = 'interview', recipientEmail, name, jobT
     'Please let me know your availability and any questions you may have.',
     '',
     'Best regards,',
-    'Mr. Manager Team',
+    signOff,
   ].join('\n')
 
   const subject = type === 'hiring'

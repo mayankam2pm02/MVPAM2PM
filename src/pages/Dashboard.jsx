@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../lib/auth.jsx'
-import { fetchJobs, fetchCandidates, fetchAllApplications, fetchTasks } from '../lib/supabase.js'
+import {
+  fetchJobs, fetchCandidates, fetchAllApplications, fetchTasks,
+  fetchEmployees, fetchOnboardingProgress, fetchTrainingModules, fetchTrainingProgress
+} from '../lib/supabase.js'
 import NotificationBell from '../components/layout/NotificationBell.jsx'
-import { hasModulePermission } from '../lib/permissions.js'
+import { hasModulePermission, isEmployeeSelfOnly, scopeEmployeesForUser } from '../lib/permissions.js'
 import {
   Briefcase, Users, CheckCircle, TrendingUp, ArrowRight,
-  MoreVertical, Plus, Filter, Calendar, Search, Clock
+  MoreVertical, Plus, Filter, Calendar, Search, Clock, ClipboardList, GraduationCap, CheckSquare
 } from 'lucide-react'
 
 // SVG Donut Chart Component
@@ -59,14 +62,56 @@ function DonutChart({ segments, totalCount }) {
 export default function Dashboard() {
   const { user } = useAuth()
   const navigate = useNavigate()
+  const isPersonalView = isEmployeeSelfOnly(user)
   const [jobs, setJobs]                   = useState([])
   const [candidates, setCandidates]       = useState([])
   const [applications, setApplications]   = useState([])
   const [tasks, setTasks]                 = useState([])
+  const [personalData, setPersonalData]   = useState({ emp: null, onboardingDone: 0, onboardingTotal: 8, trainingDone: 0, trainingTotal: 0 })
   const [loading, setLoading]             = useState(true)
 
   useEffect(() => {
     setLoading(true)
+    if (isPersonalView) {
+      Promise.all([
+        fetchEmployees(user?.company_id),
+        fetchTrainingModules(user?.company_id),
+        fetchTasks(user?.company_id)
+      ])
+        .then(async ([emps, mods, t]) => {
+          const own = scopeEmployeesForUser(emps || [], user)[0] || null
+          setTasks(t || [])
+          if (own) {
+            const [ob, tp] = await Promise.all([
+              fetchOnboardingProgress(own.id),
+              fetchTrainingProgress(own.id)
+            ])
+            const obKeys = ['docs_offer', 'docs_id', 'docs_bank', 'it_email', 'it_laptop', 'it_slack', 'hr_call', 'hr_benefits']
+            const obDone = obKeys.filter(k => ob && ob[k]).length
+            const empMods = (mods || []).filter(m => {
+              if (!m.profile_tags || m.profile_tags.length === 0) return true
+              const hasEmpTags = m.profile_tags.some(tag => tag.startsWith('emp:'))
+              if (hasEmpTags) return m.profile_tags.includes(`emp:${own.id}`)
+              return m.profile_tags.includes('all') || m.profile_tags.includes(own.training_type || 'general')
+            })
+            const doneSet = new Set((tp || []).filter(p => p.status === 'completed' || p.completed === true).map(p => p.module_id))
+            const trDone = empMods.filter(m => doneSet.has(m.id)).length
+            setPersonalData({
+              emp: own,
+              onboardingDone: obDone,
+              onboardingTotal: obKeys.length,
+              trainingDone: trDone,
+              trainingTotal: empMods.length,
+            })
+          } else {
+            setPersonalData({ emp: null, onboardingDone: 0, onboardingTotal: 8, trainingDone: 0, trainingTotal: 0 })
+          }
+        })
+        .catch(console.error)
+        .finally(() => setLoading(false))
+      return
+    }
+
     Promise.all([
       fetchJobs(user?.company_id),
       fetchCandidates(user?.company_id),
@@ -81,7 +126,97 @@ export default function Dashboard() {
       })
       .catch(console.error)
       .finally(() => setLoading(false))
-  }, [user?.company_id])
+  }, [user?.id, user?.email, user?.role, user?.company_id, isPersonalView])
+
+  if (isPersonalView) {
+    const obPct = personalData.onboardingTotal ? Math.round((personalData.onboardingDone / personalData.onboardingTotal) * 100) : 0
+    const trPct = personalData.trainingTotal ? Math.round((personalData.trainingDone / personalData.trainingTotal) * 100) : 0
+
+    return (
+      <div style={{ fontFamily: 'var(--font-body)', color: 'var(--text-1)', minHeight: '100%', paddingBottom: 40 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 28, flexWrap: 'wrap', gap: 16 }}>
+          <div>
+            <h1 style={{ fontSize: 24, fontWeight: 700, letterSpacing: '-0.5px', color: 'var(--text-1)', marginBottom: 2 }}>
+              Good day, {user?.name?.split(' ')[0] || 'there'} 👋
+            </h1>
+            <p style={{ color: 'var(--text-3)', fontSize: 13 }}>
+              Here is your personal onboarding, training, and tasks overview.
+            </p>
+          </div>
+          <NotificationBell />
+        </div>
+
+        {/* Personal Metrics */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16, marginBottom: 24 }}>
+          {[
+            { label: 'My Onboarding', value: loading ? '—' : `${obPct}%`, sub: `${personalData.onboardingDone} of ${personalData.onboardingTotal} milestones completed`, icon: ClipboardList, color: '#4F46E5', bg: '#EEF2FF', link: '/onboarding' },
+            { label: 'My Training', value: loading ? '—' : `${trPct}%`, sub: `${personalData.trainingDone} of ${personalData.trainingTotal} modules completed`, icon: GraduationCap, color: '#10B981', bg: '#ECFDF5', link: '/training' },
+            { label: 'My Tasks', value: loading ? '—' : tasks.length, sub: 'Active operational tasks', icon: CheckSquare, color: '#2563EB', bg: '#EFF6FF', link: '/crm' },
+          ].map((card, i) => (
+            <div
+              key={i}
+              className="card"
+              onClick={() => navigate(card.link)}
+              style={{ padding: 20, borderRadius: 16, background: '#FFF', border: '1px solid var(--border)', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ width: 42, height: 42, borderRadius: 12, background: card.bg, color: card.color, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <card.icon size={18} />
+                </div>
+                <ArrowRight size={15} color="var(--text-3)" />
+              </div>
+              <div>
+                <div style={{ fontSize: 26, fontWeight: 800, color: 'var(--text-1)', lineHeight: 1.1 }}>{card.value}</div>
+                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-2)', marginTop: 4 }}>{card.label}</div>
+                <div style={{ fontSize: 11, color: 'var(--text-3)', marginTop: 2 }}>{card.sub}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Personal Progress Summary Card */}
+        <div className="card" style={{ padding: 24, borderRadius: 16, background: '#FFF', border: '1px solid var(--border)', maxWidth: 820 }}>
+          <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>Your Personal Progress</h3>
+          <p style={{ fontSize: 12, color: 'var(--text-3)', marginBottom: 20 }}>
+            {personalData.emp
+              ? `${personalData.emp.name} · ${personalData.emp.job_title || 'Team Member'} (${personalData.emp.emp_id})`
+              : user?.email}
+          </p>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                <span>Onboarding Checklist</span>
+                <span style={{ color: obPct === 100 ? '#10B981' : '#4F46E5' }}>{obPct}%</span>
+              </div>
+              <div style={{ height: 8, background: '#F3F4F6', borderRadius: 99, overflow: 'hidden' }}>
+                <div style={{ height: '100%', width: `${obPct}%`, background: obPct === 100 ? '#10B981' : '#4F46E5', transition: 'width 0.4s' }} />
+              </div>
+            </div>
+
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                <span>Training Modules</span>
+                <span style={{ color: trPct === 100 ? '#10B981' : '#2563EB' }}>{trPct}%</span>
+              </div>
+              <div style={{ height: 8, background: '#F3F4F6', borderRadius: 99, overflow: 'hidden' }}>
+                <div style={{ height: '100%', width: `${trPct}%`, background: trPct === 100 ? '#10B981' : '#2563EB', transition: 'width 0.4s' }} />
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 10, marginTop: 6, flexWrap: 'wrap' }}>
+              <button className="btn btn-primary btn-sm" onClick={() => navigate('/onboarding')}>
+                Continue Onboarding <ArrowRight size={13} />
+              </button>
+              <button className="btn btn-secondary btn-sm" onClick={() => navigate('/training')}>
+                Open My Training <ArrowRight size={13} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   // Calculate live statistics
   const activeJobs = jobs.filter(j => j.status === 'active').length

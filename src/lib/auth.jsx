@@ -3,6 +3,7 @@ import {
   supabase, signIn, signOut, getProfile, isConfigured, signUp, updateProfile,
   fetchCompanies, createCompany, updateCompanyStatus
 } from './supabase.js'
+import { setCurrentEmailSender } from './emailUtils.js'
 
 const AuthContext = createContext(null)
 
@@ -251,6 +252,18 @@ export function AuthProvider({ children }) {
     impersonatedCompany: isImpersonating ? impersonatedCompany : null,
     realRole: baseUser.role
   } : null
+
+  useEffect(() => {
+    if (effectiveUser) {
+      setCurrentEmailSender({
+        name: effectiveUser.name,
+        email: effectiveUser.email,
+        companyName: effectiveUser.company_name,
+      })
+    } else {
+      setCurrentEmailSender(null)
+    }
+  }, [effectiveUser?.name, effectiveUser?.email, effectiveUser?.company_name])
 
   return (
     <AuthContext.Provider value={{

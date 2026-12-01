@@ -1,11 +1,14 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { fetchAllApplications, fetchTasks } from '../../lib/supabase.js'
+import { useAuth } from '../../lib/auth.jsx'
+import { isEmployeeSelfOnly } from '../../lib/permissions.js'
 import {
   Bell, User, Sparkles, CheckCircle2, XCircle, Calendar, CheckSquare, X, Info
 } from 'lucide-react'
 
 export default function NotificationBell() {
+  const { user } = useAuth()
   const navigate = useNavigate()
   const [isOpen, setIsOpen] = useState(false)
   const [notifications, setNotifications] = useState([])
@@ -17,7 +20,7 @@ export default function NotificationBell() {
     // Poll every 10 seconds to keep updates real-time
     const interval = setInterval(loadNotifications, 10000)
     return () => clearInterval(interval)
-  }, [])
+  }, [user?.id, user?.email, user?.role, user?.company_id])
 
   useEffect(() => {
     function handleClickOutside(event) {
@@ -31,9 +34,10 @@ export default function NotificationBell() {
 
   async function loadNotifications() {
     try {
+      const selfOnly = isEmployeeSelfOnly(user)
       const [apps, tasks] = await Promise.all([
-        fetchAllApplications(),
-        fetchTasks()
+        selfOnly ? Promise.resolve([]) : fetchAllApplications(user?.company_id),
+        fetchTasks(user?.company_id)
       ])
 
       const list = []

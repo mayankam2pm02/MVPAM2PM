@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react'
 import { fetchLeads, updateLead, logCall, fetchTasks, createLead, createTask, fetchEmployees, createEmployee, generateTemporaryPassword } from '../lib/supabase.js'
 import { useAuth } from '../lib/auth.jsx'
 import { sendWhatsAppMessage } from '../lib/twilio.js'
-import { sendConsentEmail, sendEmployeeWelcomeEmail } from '../lib/resend.js'
+import { sendOutreachEmail, sendEmployeeWelcomeEmail } from '../lib/resend.js'
+import { resolveSenderName } from '../lib/emailUtils.js'
 import {
   Phone, CheckSquare, Clock, Plus, Bell, MessageSquare, Target, Calendar, Upload, X, CheckCircle,
   FileText, UserPlus, ChevronDown, ChevronUp, Loader, Users, Mail, MessageCircle, Save, StickyNote,
@@ -77,6 +78,7 @@ function ModalFooter({ onClose, children }) {
 
 // ─── Upload Tasks Modal ────────────────────────────────────────
 function UploadTasksModal({ onClose, onSaved }) {
+  const { user } = useAuth()
   const fileRef = useRef()
   const [step, setStep]             = useState('upload')   // upload | allocate | saving | done
   const [rows, setRows]             = useState([])
@@ -146,7 +148,9 @@ function UploadTasksModal({ onClose, onSaved }) {
           employeeId: emp.emp_id || empId,
           password,
           role: newEmp.role.trim() || 'Employee',
-          companyName: user?.company_name || 'AM2PM Support'
+          companyName: user?.company_name,
+          senderName: user?.name,
+          senderEmail: user?.email
         })
       } catch (mailErr) {
         console.warn('Welcome email error:', mailErr)
@@ -723,8 +727,8 @@ const WHATSAPP_TEMPLATES = [
 ]
 
 const EMAIL_TEMPLATES = [
-  { label: 'Welcome Intro', subject: "Welcome to {company}!", body: "Dear {name},\n\nThank you for your interest in {company}. We would love to set up a quick introduction call to see how we can assist you with your operational bottlenecks.\n\nBest regards,\nThe {company} Team" },
-  { label: 'Demo Meeting Request', subject: "Live product demo with {company}", body: "Dear {name},\n\nI hope you are doing well.\n\nLet's schedule a live product demo this week. Please select a time slot that works best for you here: {schedulerUrl}.\n\nBest regards,\nThe {company} Team" }
+  { label: 'Welcome Intro', subject: "Welcome to {company}!", body: "Dear {name},\n\nThank you for your interest in {company}. We would love to set up a quick introduction call to see how we can assist you with your operational bottlenecks.\n\nBest regards,\n{sender}" },
+  { label: 'Demo Meeting Request', subject: "Live product demo with {company}", body: "Dear {name},\n\nI hope you are doing well.\n\nLet's schedule a live product demo this week. Please select a time slot that works best for you here: {schedulerUrl}.\n\nBest regards,\n{sender}" }
 ]
 
 
@@ -1330,8 +1334,11 @@ Please complete this operational checklist item today.`
                       <button 
                         onClick={() => {
                           if (!lead.phone) { alert('No phone number on file.'); return }
+                          const senderDisplay = resolveSenderName({ senderName: user?.name, senderEmail: user?.email, fallbackName: user?.company_name || 'Hiring Team' })
+                          const envCo = import.meta.env.VITE_COMPANY_NAME
+                          const company = user?.company_name || (envCo && !/^mr\.?\s*manager/i.test(envCo) ? envCo : '') || senderDisplay
                           setOutreachModal({ type: 'whatsapp', lead })
-                          setOutreachBody(`Hi ${lead.name} 👋, I'm reaching out from ${import.meta.env.VITE_COMPANY_NAME || 'Mr. Manager'} regarding your operational enquiry. Do you have 5 minutes for a quick chat today?`)
+                          setOutreachBody(`Hi ${lead.name} 👋, I'm ${senderDisplay} reaching out from ${company} regarding your operational enquiry. Do you have 5 minutes for a quick chat today?`)
                         }} 
                         className="btn btn-ghost btn-sm" 
                         style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--text-2)', height: 28, background: 'none', border: 'none', cursor: 'pointer' }}
@@ -1342,9 +1349,12 @@ Please complete this operational checklist item today.`
                       <button 
                         onClick={() => {
                           if (!lead.email) { alert('No email on file.'); return }
+                          const senderDisplay = resolveSenderName({ senderName: user?.name, senderEmail: user?.email, fallbackName: user?.company_name || 'Hiring Team' })
+                          const envCo = import.meta.env.VITE_COMPANY_NAME
+                          const company = user?.company_name || (envCo && !/^mr\.?\s*manager/i.test(envCo) ? envCo : '') || senderDisplay
                           setOutreachModal({ type: 'email', lead })
-                          setOutreachSubject(`Welcome to ${import.meta.env.VITE_COMPANY_NAME || 'Mr. Manager'}!`)
-                          setOutreachBody(`Dear ${lead.name},\n\nThank you for your interest in our solutions. We would love to set up a quick introduction call.\n\nBest regards,\nThe Hiring Team`)
+                          setOutreachSubject(`Welcome to ${company}!`)
+                          setOutreachBody(`Dear ${lead.name},\n\nThank you for your interest in our solutions. We would love to set up a quick introduction call.\n\nBest regards,\n${senderDisplay}`)
                         }} 
                         className="btn btn-ghost btn-sm" 
                         style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--text-2)', height: 28, background: 'none', border: 'none', cursor: 'pointer' }}
@@ -1564,17 +1574,20 @@ Please complete this operational checklist item today.`
                     const templates = outreachModal.type === 'whatsapp' ? WHATSAPP_TEMPLATES : EMAIL_TEMPLATES
                     const t = templates[idx]
                     if (t) {
-                      const company = import.meta.env.VITE_COMPANY_NAME || 'Mr. Manager'
+                      const senderDisplay = resolveSenderName({ senderName: user?.name, senderEmail: user?.email, fallbackName: user?.company_name || 'Hiring Team' })
+                      const envCo = import.meta.env.VITE_COMPANY_NAME
+                      const company = user?.company_name || (envCo && !/^mr\.?\s*manager/i.test(envCo) ? envCo : '') || senderDisplay
                       const scheduler = localStorage.getItem('company_scheduler_url') || 'https://cal.com/company/interview'
                       
                       let bodyText = t.body
                         .replace(/{name}/g, outreachModal.lead.name)
                         .replace(/{company}/g, company)
+                        .replace(/{sender}/g, senderDisplay)
                         .replace(/{schedulerUrl}/g, scheduler)
                       
                       setOutreachBody(bodyText)
                       if (outreachModal.type === 'email') {
-                        setOutreachSubject(t.subject.replace(/{company}/g, company))
+                        setOutreachSubject(t.subject.replace(/{company}/g, company).replace(/{sender}/g, senderDisplay))
                       }
                     }
                   }}
@@ -1617,14 +1630,20 @@ Please complete this operational checklist item today.`
                       if (outreachModal.type === 'whatsapp') {
                         await sendWhatsAppMessage({ to: outreachModal.lead.phone, body: outreachBody })
                       } else {
-                        await sendConsentEmail({
-                          candidateName: outreachModal.lead.name,
-                          candidateEmail: outreachModal.lead.email,
-                          jobTitle: 'CRM Lead Follow-up',
-                          jobLocation: 'Mumbai',
-                          salary: 'N/A',
-                          consentToken: 'mock-crm-token'
+                        const mailRes = await sendOutreachEmail({
+                          to: outreachModal.lead.email,
+                          subject: outreachSubject,
+                          body: outreachBody,
+                          senderName: user?.name,
+                          senderEmail: user?.email,
+                          companyName: user?.company_name
                         })
+                        if (mailRes?.sent) {
+                          setMsg(`✅ Email sent to ${outreachModal.lead.email}!`)
+                          setTimeout(() => setMsg(''), 4000)
+                        } else {
+                          alert(`Email was not sent automatically: ${mailRes?.reason || 'opened draft in your mail app.'}`)
+                        }
                       }
                       setOutreachModal(null)
                     } catch (err) {

@@ -1,4 +1,7 @@
 import { useState, useEffect } from 'react'
+import { useAuth } from '../lib/auth.jsx'
+import { resolveSenderName } from '../lib/emailUtils.js'
+import { isEmployeeSelfOnly, scopeEmployeesForUser } from '../lib/permissions.js'
 import {
   fetchEmployees,
   fetchOnboardingProgress,
@@ -23,6 +26,8 @@ const ONBOARDING_TASKS = [
 ]
 
 export default function Onboarding() {
+  const { user } = useAuth()
+  const isPersonalView = isEmployeeSelfOnly(user)
   const [employees, setEmployees] = useState([])
   const [onboardingTasks, setOnboardingTasks] = useState({})
   const [selectedEmp, setSelectedEmp] = useState(null)
@@ -32,26 +37,31 @@ export default function Onboarding() {
   const [msg, setMsg] = useState('')
 
   useEffect(() => {
-    fetchEmployees()
+    setLoading(true)
+    fetchEmployees(user?.company_id)
       .then(async (e) => {
-        setEmployees(e || [])
+        const scoped = scopeEmployeesForUser(e || [], user)
+        setEmployees(scoped)
 
-        if (e && e.length > 0) {
-          // Fetch onboarding checklist map
-          const oProgress = await Promise.all(e.map(emp => fetchOnboardingProgress(emp.id)))
+        if (scoped.length > 0) {
+          // Fetch onboarding checklist map only for visible employee(s)
+          const oProgress = await Promise.all(scoped.map(emp => fetchOnboardingProgress(emp.id)))
           const oMap = {}
-          e.forEach((emp, i) => {
+          scoped.forEach((emp, i) => {
             oMap[emp.id] = oProgress[i] || {}
           })
           setOnboardingTasks(oMap)
 
           // Default selection
-          setSelectedEmp(e[0])
+          setSelectedEmp(scoped[0])
+        } else {
+          setOnboardingTasks({})
+          setSelectedEmp(null)
         }
       })
       .catch(console.error)
       .finally(() => setLoading(false))
-  }, [])
+  }, [user?.id, user?.email, user?.role, user?.company_id])
 
   function selectEmp(emp) {
     setSelectedEmp(emp)
@@ -119,7 +129,9 @@ export default function Onboarding() {
       return
     }
 
-    const company = import.meta.env.VITE_COMPANY_NAME || 'Mr. Manager'
+    const senderDisplay = resolveSenderName({ senderName: user?.name, senderEmail: user?.email, fallbackName: user?.company_name || 'HR Team' })
+    const envCo = import.meta.env.VITE_COMPANY_NAME
+    const company = user?.company_name || (envCo && !/^mr\.?\s*manager/i.test(envCo) ? envCo : '') || senderDisplay
     const body = `Hi ${selectedEmp.name} 👋,
 
 This is a reminder from the ${company} HR team regarding your onboarding checklist. Please complete the following pending tasks:
@@ -129,7 +141,7 @@ ${pending.map((t, idx) => `${idx + 1}. ${t}`).join('\n')}
 Let us know if you require any assistance!
 
 Best regards,
-HR Team`
+${senderDisplay}`
 
     try {
       await sendWhatsAppMessage({ to: selectedEmp.phone, body })
@@ -151,12 +163,19 @@ HR Team`
 
   const avgProgress = totalEmployees ? Math.round(progressSum / totalEmployees) : 0
 
-  const stats = [
-    { label: 'Total Hires Tracking', value: totalEmployees, bg: '#EEF2FF', color: '#4F46E5', icon: Users, subtext: 'In onboarding process' },
-    { label: 'Completed Induction', value: completedCount, bg: '#ECFDF5', color: '#10B981', icon: CheckSquare, subtext: 'All tasks checklist checked' },
-    { label: 'In Progress Hires', value: inProgressCount, bg: '#EFF6FF', color: '#2563EB', icon: Clock, subtext: 'Pending steps remaining' },
-    { label: 'Average Onboarding', value: `${avgProgress}%`, bg: '#F5F3FF', color: '#7C3AED', icon: Award, subtext: 'Across all tracked hires' }
-  ]
+  const stats = isPersonalView
+    ? [
+        { label: 'Completed Steps', value: `${checklistCount} / ${totalPossible}`, bg: '#ECFDF5', color: '#10B981', icon: CheckSquare, subtext: 'Your completed milestones' },
+        { label: 'Remaining Steps', value: Math.max(0, totalPossible - checklistCount), bg: '#EFF6FF', color: '#2563EB', icon: Clock, subtext: 'Pending checklist items' },
+        { label: 'My Progress', value: `${currentProgress}%`, bg: '#F5F3FF', color: '#7C3AED', icon: Award, subtext: 'Your onboarding completion' },
+        { label: 'Onboarding Status', value: currentProgress === 100 ? 'Done' : currentProgress > 0 ? 'Active' : 'Pending', bg: '#EEF2FF', color: '#4F46E5', icon: Users, subtext: selectedEmp?.emp_id || 'Personal tracker' }
+      ]
+    : [
+        { label: 'Total Hires Tracking', value: totalEmployees, bg: '#EEF2FF', color: '#4F46E5', icon: Users, subtext: 'In onboarding process' },
+        { label: 'Completed Induction', value: completedCount, bg: '#ECFDF5', color: '#10B981', icon: CheckSquare, subtext: 'All tasks checklist checked' },
+        { label: 'In Progress Hires', value: inProgressCount, bg: '#EFF6FF', color: '#2563EB', icon: Clock, subtext: 'Pending steps remaining' },
+        { label: 'Average Onboarding', value: `${avgProgress}%`, bg: '#F5F3FF', color: '#7C3AED', icon: Award, subtext: 'Across all tracked hires' }
+      ]
 
   const filteredEmployees = employees.filter(emp => {
     const matchesSearch = emp.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -174,8 +193,14 @@ HR Team`
       {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24, flexWrap: 'wrap', gap: 16 }}>
         <div>
-          <h1 style={{ fontSize: 24, fontWeight: 700, color: 'var(--text-1)', marginBottom: 2 }}>Onboarding Tracker</h1>
-          <p style={{ color: 'var(--text-3)', fontSize: 13 }}>Monitor and process induction steps, IT hardware supply, and compliance course onboarding.</p>
+          <h1 style={{ fontSize: 24, fontWeight: 700, color: 'var(--text-1)', marginBottom: 2 }}>
+            {isPersonalView ? 'My Onboarding' : 'Onboarding Tracker'}
+          </h1>
+          <p style={{ color: 'var(--text-3)', fontSize: 13 }}>
+            {isPersonalView
+              ? 'View and track your personal induction steps, IT setup, and compliance checklist.'
+              : 'Monitor and process induction steps, IT hardware supply, and compliance course onboarding.'}
+          </p>
         </div>
       </div>
 
@@ -195,81 +220,91 @@ HR Team`
         ))}
       </div>
 
-      {/* Filters Row */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', gap: 4, background: '#EFF1F5', padding: 4, borderRadius: 10 }}>
-          {[
-            ['all', 'All Hires'],
-            ['in_progress', 'In Progress'],
-            ['completed', 'Completed']
-          ].map(([tab, label]) => (
-            <button
-              key={tab}
-              onClick={() => setActiveTab(tab)}
-              style={{
-                border: 'none', outline: 'none', padding: '6px 14px', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer', transition: 'all 0.2s',
-                background: activeTab === tab ? '#FFF' : 'transparent',
-                color: activeTab === tab ? '#4F46E5' : 'var(--text-3)',
-                boxShadow: activeTab === tab ? '0 2px 6px rgba(0,0,0,0.05)' : 'none'
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+      {/* Filters Row (Management only) */}
+      {!isPersonalView && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 4, background: '#EFF1F5', padding: 4, borderRadius: 10 }}>
+            {[
+              ['all', 'All Hires'],
+              ['in_progress', 'In Progress'],
+              ['completed', 'Completed']
+            ].map(([tab, label]) => (
+              <button
+                key={tab}
+                onClick={() => setActiveTab(tab)}
+                style={{
+                  border: 'none', outline: 'none', padding: '6px 14px', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer', transition: 'all 0.2s',
+                  background: activeTab === tab ? '#FFF' : 'transparent',
+                  color: activeTab === tab ? '#4F46E5' : 'var(--text-3)',
+                  boxShadow: activeTab === tab ? '0 2px 6px rgba(0,0,0,0.05)' : 'none'
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flex: 1, justifyContent: 'flex-end', minWidth: 280 }}>
-          <div style={{ position: 'relative', width: '100%', maxWidth: 260 }}>
-            <Search size={15} color="var(--text-3)" style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)' }} />
-            <input
-              type="text"
-              placeholder="Search employee, role..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              style={{ paddingLeft: 34, height: 38, fontSize: 13, borderRadius: 8, border: '1px solid var(--border)', background: '#FFF', outline: 'none', width: '100%' }}
-            />
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flex: 1, justifyContent: 'flex-end', minWidth: 280 }}>
+            <div style={{ position: 'relative', width: '100%', maxWidth: 260 }}>
+              <Search size={15} color="var(--text-3)" style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)' }} />
+              <input
+                type="text"
+                placeholder="Search employee, role..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                style={{ paddingLeft: 34, height: 38, fontSize: 13, borderRadius: 8, border: '1px solid var(--border)', background: '#FFF', outline: 'none', width: '100%' }}
+              />
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {/* Main Grid Content */}
       {employees.length === 0 ? (
         <div className="card" style={{ padding: '48px 24px', textAlign: 'center', borderRadius: 16, background: '#FFF', border: '1px solid var(--border)' }}>
           <ClipboardList size={40} color="#4F46E5" style={{ marginBottom: 16, opacity: 0.5 }} />
-          <h2 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>No Hires tracked yet</h2>
-          <p style={{ color: 'var(--text-3)', fontSize: 13, maxWidth: 380, margin: '0 auto' }}>Go to the Hiring Pipeline and click "Hire" on eligible candidates to automatically track them here.</p>
+          <h2 style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>
+            {isPersonalView ? 'Your onboarding checklist is not ready yet' : 'No Hires tracked yet'}
+          </h2>
+          <p style={{ color: 'var(--text-3)', fontSize: 13, maxWidth: 380, margin: '0 auto' }}>
+            {isPersonalView
+              ? 'No personal onboarding profile was found for your account yet. Please contact your HR team if you need access.'
+              : 'Go to the Hiring Pipeline and click "Hire" on eligible candidates to automatically track them here.'}
+          </p>
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: 20, alignItems: 'flex-start' }}>
-          {/* Hires Sidebar List */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: '60vh', overflowY: 'auto' }}>
-            {filteredEmployees.map(emp => {
-              const isSelected = selectedEmp?.id === emp.id
-              const { pct } = getEmpProgress(emp.id)
+        <div style={isPersonalView ? { display: 'grid', gridTemplateColumns: '1fr', maxWidth: 860, gap: 20 } : { display: 'grid', gridTemplateColumns: '320px 1fr', gap: 20, alignItems: 'flex-start' }}>
+          {/* Hires Sidebar List (Management only) */}
+          {!isPersonalView && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: '60vh', overflowY: 'auto' }}>
+              {filteredEmployees.map(emp => {
+                const isSelected = selectedEmp?.id === emp.id
+                const { pct } = getEmpProgress(emp.id)
 
-              return (
-                <div
-                  key={emp.id}
-                  onClick={() => selectEmp(emp)}
-                  style={{
-                    padding: '12px 14px', borderRadius: 12, background: '#FFF', border: isSelected ? '1.5px solid #4F46E5' : '1px solid var(--border)', cursor: 'pointer',
-                    boxShadow: '0 4px 18px rgba(0,0,0,0.01)', transition: 'all 0.2s'
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <div className="avatar" style={{ width: 34, height: 34, fontSize: 11, background: '#EEF2FF', color: '#4F46E5', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      {emp.name?.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase()}
+                return (
+                  <div
+                    key={emp.id}
+                    onClick={() => selectEmp(emp)}
+                    style={{
+                      padding: '12px 14px', borderRadius: 12, background: '#FFF', border: isSelected ? '1.5px solid #4F46E5' : '1px solid var(--border)', cursor: 'pointer',
+                      boxShadow: '0 4px 18px rgba(0,0,0,0.01)', transition: 'all 0.2s'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <div className="avatar" style={{ width: 34, height: 34, fontSize: 11, background: '#EEF2FF', color: '#4F46E5', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                        {emp.name?.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase()}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-1)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{emp.name}</div>
+                        <div style={{ fontSize: 10, color: 'var(--text-3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 1 }}>{emp.job_title}</div>
+                      </div>
+                      <span style={{ fontSize: 12, fontWeight: 800, color: pct === 100 ? '#10B981' : '#4F46E5' }}>{pct}%</span>
                     </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-1)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{emp.name}</div>
-                      <div style={{ fontSize: 10, color: 'var(--text-3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 1 }}>{emp.job_title}</div>
-                    </div>
-                    <span style={{ fontSize: 12, fontWeight: 800, color: pct === 100 ? '#10B981' : '#4F46E5' }}>{pct}%</span>
                   </div>
-                </div>
-              )
-            })}
-          </div>
+                )
+              })}
+            </div>
+          )}
 
           {/* Selected Hire Details & Milestones */}
           {selectedEmp && (
@@ -285,9 +320,11 @@ HR Team`
                     <p style={{ fontSize: 12, color: 'var(--text-3)', margin: '2px 0 0' }}>{selectedEmp.job_title} · {selectedEmp.emp_id} ({selectedEmp.department || 'General'})</p>
                     <p style={{ fontSize: 11, color: 'var(--text-3)', margin: '1px 0 0' }}>{selectedEmp.email} {selectedEmp.phone && `· ${selectedEmp.phone}`}</p>
                   </div>
-                  <button className="btn btn-secondary btn-sm" onClick={handleSendReminder} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: '#16A34A', borderColor: '#BBF7D0', background: '#F0FDF4' }}>
-                    <MessageCircle size={14} /> Send WhatsApp Reminder
-                  </button>
+                  {!isPersonalView && (
+                    <button className="btn btn-secondary btn-sm" onClick={handleSendReminder} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: '#16A34A', borderColor: '#BBF7D0', background: '#F0FDF4' }}>
+                      <MessageCircle size={14} /> Send WhatsApp Reminder
+                    </button>
+                  )}
                 </div>
 
                 {/* Progress bar */}

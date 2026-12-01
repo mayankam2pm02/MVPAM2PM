@@ -226,3 +226,53 @@ export function hasActionPermission(roleOrUser, moduleKey, action = 'view', cust
   if (role === 'admin') return true
   return false
 }
+
+const MANAGEMENT_ROLES = new Set(['superadmin', 'admin', 'hr', 'manager'])
+
+/**
+ * Returns true when the logged-in user is an employee / hired candidate who
+ * should only see their own personal onboarding, training, and progress data.
+ */
+export function isEmployeeSelfOnly(user) {
+  if (!user) return false
+  const role = String(user.role || '').trim().toLowerCase()
+  return !MANAGEMENT_ROLES.has(role)
+}
+
+/**
+ * Matches an employee record to the currently logged-in user by profile_id, id,
+ * emp_id, or email (case-insensitive).
+ */
+export function isOwnEmployeeRecord(emp, user) {
+  if (!emp || !user) return false
+
+  if (user.id && (emp.profile_id === user.id || emp.id === user.id)) return true
+  if (user.supabaseId && emp.profile_id === user.supabaseId) return true
+
+  const userEmpId = (user.emp_id || '').trim().toLowerCase()
+  const empCode   = (emp.emp_id  || '').trim().toLowerCase()
+  if (userEmpId && empCode && userEmpId === empCode) return true
+
+  const userEmail = (user.email || '').trim().toLowerCase()
+  const empEmail  = (emp.email  || '').trim().toLowerCase()
+  if (userEmail && empEmail && userEmail === empEmail) return true
+
+  return false
+}
+
+/**
+ * Filters a list of employees so employee/candidate logins only receive their
+ * own record (prioritizing profile_id match if duplicates exist).
+ * Management roles (superadmin, admin, hr, manager) receive the full list.
+ */
+export function scopeEmployeesForUser(employees, user) {
+  const list = Array.isArray(employees) ? employees : []
+  if (!isEmployeeSelfOnly(user)) return list
+
+  const matches = list.filter(emp => isOwnEmployeeRecord(emp, user))
+  if (matches.length <= 1) return matches
+
+  // Prefer direct profile_id/id match if duplicate records exist for the same email
+  const exact = matches.find(emp => (user.id && (emp.profile_id === user.id || emp.id === user.id)) || (user.supabaseId && emp.profile_id === user.supabaseId))
+  return [exact || matches[0]]
+}

@@ -48,7 +48,50 @@ test('buildEmailDraft creates a hiring-specific subject and body', () => {
   assert.match(draft.body, /job/i)
 })
 
-import { sanitizeManualEmail, makePlaceholderEmail } from './emailUtils.js'
+import { sanitizeManualEmail, makePlaceholderEmail, formatNameFromEmail, resolveSenderName, setCurrentEmailSender } from './emailUtils.js'
+
+test('formatNameFromEmail derives a readable name from an email address', () => {
+  assert.equal(formatNameFromEmail('priya.sharma@acme.com'), 'Priya Sharma')
+  assert.equal(formatNameFromEmail('rahul_verma23@gmail.com'), 'Rahul Verma')
+  assert.equal(formatNameFromEmail('hr@am2pmsupport.com'), 'HR')
+  assert.equal(formatNameFromEmail('mayank@am2pmsupport.com'), 'Mayank')
+})
+
+test('resolveSenderName prefers sender name, cleans role badges, derives from email, and never returns Mr. Manager', () => {
+  setCurrentEmailSender(null)
+  assert.equal(resolveSenderName({ senderName: 'Priya Sharma', senderEmail: 'priya@acme.com' }), 'Priya Sharma')
+  assert.equal(resolveSenderName({ senderName: 'Mayank (Super Admin)', senderEmail: 'mayank@am2pmsupport.com' }), 'Mayank')
+  assert.equal(resolveSenderName({ senderName: 'sujay.dey', senderEmail: 'sujay.dey@am2pmsupport.com' }), 'Sujay Dey')
+  assert.equal(resolveSenderName({ senderName: 'Mr. Manager', senderEmail: 'priya.sharma@acme.com' }), 'Priya Sharma')
+  assert.equal(resolveSenderName({ senderName: '', senderEmail: 'anita_desai@acme.com' }), 'Anita Desai')
+
+  setCurrentEmailSender({ name: 'Rahul Verma', email: 'rahul@acme.com', companyName: 'Acme Corp' })
+  assert.equal(resolveSenderName(), 'Rahul Verma')
+  setCurrentEmailSender(null)
+})
+
+test('buildEmailDraft signs off with sender name instead of Mr. Manager Team', () => {
+  setCurrentEmailSender(null)
+  const draftWithSender = buildEmailDraft({
+    type: 'hiring',
+    recipientEmail: 'cand@example.org',
+    name: 'Arjun',
+    jobTitle: 'Sales Executive',
+    senderName: 'Priya Sharma',
+    senderEmail: 'priya@acme.com',
+  })
+  assert.match(draftWithSender.body, /Best regards,\nPriya Sharma$/)
+  assert.doesNotMatch(draftWithSender.body, /Mr\. Manager/i)
+
+  const draftFromEmailOnly = buildEmailDraft({
+    type: 'interview',
+    recipientEmail: 'cand@example.org',
+    name: 'Arjun',
+    jobTitle: 'Sales Executive',
+    senderEmail: 'sujay.dey@am2pmsupport.com',
+  })
+  assert.match(draftFromEmailOnly.body, /Best regards,\nSujay Dey$/)
+})
 
 test('extractCandidateEmail strips a phone number glued in front of the address', () => {
   assert.equal(extractCandidateEmail('Phone: 9876543210john.doe@gmail.com'), 'john.doe@gmail.com')
