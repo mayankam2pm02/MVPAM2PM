@@ -7,11 +7,19 @@ import { setCurrentEmailSender } from './emailUtils.js'
 
 const AuthContext = createContext(null)
 
+function hasRecoveryParamsInUrl() {
+  if (typeof window === 'undefined') return false
+  const hash = window.location.hash || ''
+  const search = window.location.search || ''
+  return /(?:^|[#&?])type=recovery(?:&|$)/i.test(hash) || /(?:^|[?&])type=recovery(?:&|$)/i.test(search)
+}
+
 export function AuthProvider({ children }) {
   const [user,    setUser]    = useState(null)
   const [profile, setProfile] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error,   setError]   = useState('')
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(() => hasRecoveryParamsInUrl())
 
   // Multi-Tenancy & Company Switcher State
   const [companies, setCompanies] = useState([])
@@ -71,7 +79,12 @@ export function AuthProvider({ children }) {
     let subscription
     if (isConfigured) {
       try {
-        const res = supabase.auth.onAuthStateChange((_event, session) => {
+        const res = supabase.auth.onAuthStateChange((event, session) => {
+          if (event === 'PASSWORD_RECOVERY') {
+            setIsPasswordRecovery(true)
+          } else if (event === 'SIGNED_OUT') {
+            setIsPasswordRecovery(false)
+          }
           if (session?.user) {
             setUser(session.user)
             loadProfile(session.user.id)
@@ -265,6 +278,10 @@ export function AuthProvider({ children }) {
     }
   }, [effectiveUser?.name, effectiveUser?.email, effectiveUser?.company_name])
 
+  const clearPasswordRecovery = useCallback(() => {
+    setIsPasswordRecovery(false)
+  }, [])
+
   return (
     <AuthContext.Provider value={{
       user: effectiveUser,
@@ -272,6 +289,8 @@ export function AuthProvider({ children }) {
       isSuperAdmin,
       isImpersonating,
       impersonatedCompany,
+      isPasswordRecovery,
+      clearPasswordRecovery,
       companies,
       switchCompany,
       exitCompanyView,

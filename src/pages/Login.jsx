@@ -604,15 +604,14 @@ export default function Login() {
 
               {/* Forgot Password link (Login mode only) */}
               {mode === 'login' && (
-                <span
+                <button
+                  type="button"
                   className="forgot-pass-link"
-                  role="button"
-                  tabIndex={0}
+                  style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', display: 'block', marginLeft: 'auto' }}
                   onClick={() => { setMode('forgot'); setFormError(''); if (setError) setError(''); setSuccess('') }}
-                  onKeyDown={e => { if (e.key === 'Enter') { setMode('forgot'); setFormError(''); if (setError) setError(''); setSuccess('') } }}
                 >
                   Forgot Password
-                </span>
+                </button>
               )}
 
               {/* Status Feedbacks */}

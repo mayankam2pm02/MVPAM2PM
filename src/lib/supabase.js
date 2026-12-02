@@ -1021,35 +1021,88 @@ function isNetworkFailure(err) {
 
 /**
  * "Forgot password": emails the user a secure reset link that opens /reset-password.
- * Always resolves the same way whether or not the account exists (no account enumeration).
+ * 1) Tries our server-side /api/forgot-password endpoint first (which uses Supabase
+ *    Admin generate_link + Resend when SUPABASE_SERVICE_ROLE_KEY is configured on Vercel,
+ *    bypassing Supabase's 2-email/hr default SMTP cap and redirect allowlist issues).
+ * 2) Falls back seamlessly to `supabase.auth.resetPasswordForEmail` when server-side
+ *    admin reset is not configured.
  */
 export async function requestPasswordReset(email) {
   const normEmail = (email || '').trim().toLowerCase()
   if (!normEmail) throw new Error('Please enter your email address.')
+  if (!/^[a-z0-9._%+\-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,24}$/i.test(normEmail)) {
+    throw new Error('Please enter a valid email address.')
+  }
 
   if (!isConfigured) {
     throw new Error('Password reset emails need the live database connection. Please ask your administrator to reset your password.')
   }
 
-  const redirectTo = `${window.location.origin}/reset-password`
+  const origin = typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : 'https://mrmanager.am2pmsupport.in'
+
+  // 1. Try server-side Resend-powered password reset endpoint first
+  try {
+    const apiRes = await fetch('/api/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: normEmail, origin }),
+    })
+    const contentType = apiRes.headers.get('content-type') || ''
+    if (contentType.includes('application/json')) {
+      const apiData = await apiRes.json().catch(() => ({}))
+      if (apiRes.ok && apiData?.sent === true) {
+        return { sent: true, provider: apiData.provider || 'resend' }
+      }
+      // If server returned a real error (not a fallback signal), surface it clearly
+      if (!apiData?.fallback && apiData?.error) {
+        throw new Error(apiData.error)
+      }
+    }
+  } catch (apiErr) {
+    // Only rethrow intentional API validation/delivery errors; network/404 falls through to Supabase Auth
+    if (apiErr?.message && !/failed to fetch|load failed|networkerror|unexpected token/i.test(apiErr.message)) {
+      throw apiErr
+    }
+  }
+
+  // 2. Fallback: Supabase built-in resetPasswordForEmail
+  const redirectTo = `${origin}/reset-password`
   const { error } = await supabase.auth.resetPasswordForEmail(normEmail, { redirectTo })
   if (error) {
     if (isNetworkFailure(error)) {
       throw new Error('Could not reach the server. Check your internet connection, or ask your administrator to reset your password.')
     }
-    if (/rate limit|too many|seconds/i.test(error.message || '')) {
-      throw new Error('Too many requests. Please wait a minute and try again.')
+    if (/rate limit|too many|seconds|over_email_send_rate_limit/i.test(error.message || '')) {
+      throw new Error('Email rate limit reached on Supabase built-in email. Please wait a few minutes, or ask your admin to add SUPABASE_SERVICE_ROLE_KEY in Vercel to send via Resend.')
+    }
+    if (/error sending recovery email|smtp/i.test(error.message || '')) {
+      throw new Error('Could not send recovery email from Supabase. Ask your admin to check Supabase SMTP settings or add SUPABASE_SERVICE_ROLE_KEY in Vercel to send via Resend.')
     }
     throw error
   }
-  return true
+  return { sent: true, provider: 'supabase' }
 }
 
 /** Sets a new password for the currently signed-in (or recovery-link) session. */
 export async function updateOwnPassword(newPassword) {
   if (!newPassword || newPassword.length < 6) throw new Error('Password must be at least 6 characters.')
-  const { error } = await supabase.auth.updateUser({ password: newPassword })
+  const { data, error } = await supabase.auth.updateUser({ password: newPassword })
   if (error) throw error
+
+  // Keep local fallback account in sync if present
+  const updatedEmail = data?.user?.email?.trim().toLowerCase()
+  if (updatedEmail) {
+    try {
+      const mockUsers = getMockDB('mock_registered_users', {})
+      if (mockUsers[updatedEmail]) {
+        mockUsers[updatedEmail].password = newPassword
+        saveMockDB('mock_registered_users', mockUsers)
+      }
+    } catch {}
+  }
+
   return true
 }
 

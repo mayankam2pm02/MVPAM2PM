@@ -2,15 +2,19 @@ import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Eye, EyeOff, KeyRound, CheckCircle2, AlertCircle } from 'lucide-react'
 import { supabase, isConfigured, updateOwnPassword } from '../lib/supabase.js'
+import { useAuth } from '../lib/auth.jsx'
 
 /**
- * Opened from the "Reset password" email link (/reset-password#access_token=...&type=recovery).
- * supabase-js reads the token from the URL and creates a temporary recovery session,
- * which lets the user choose a new password.
+ * Opened from the "Reset password" email link.
+ * Supports all Supabase recovery formats:
+ * - ?token_hash=...&type=recovery   (Resend / Admin generate_link or OTP template)
+ * - ?code=...                       (PKCE flow)
+ * - #access_token=...&refresh_token=...&type=recovery (Implicit flow)
  */
 export default function ResetPassword() {
   const navigate = useNavigate()
-  const [ready, setReady]       = useState(false)   // recovery session found
+  const { clearPasswordRecovery } = useAuth()
+  const [ready, setReady]       = useState(false)   // recovery session verified
   const [checking, setChecking] = useState(true)
   const [linkError, setLinkError] = useState('')
   const [password, setPassword] = useState('')
@@ -27,9 +31,11 @@ export default function ResetPassword() {
       return
     }
 
-    // The link itself can carry an error (expired / already used)
-    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''))
-    const urlError = hashParams.get('error_description') || new URLSearchParams(window.location.search).get('error_description')
+    const searchParams = new URLSearchParams(window.location.search)
+    const hashParams   = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+
+    // 1. Check if the link itself returned an error (expired / already used)
+    const urlError = hashParams.get('error_description') || searchParams.get('error_description') || hashParams.get('error') || searchParams.get('error')
     if (urlError) {
       setLinkError(urlError.replace(/\+/g, ' '))
       setChecking(false)
@@ -37,20 +43,117 @@ export default function ResetPassword() {
     }
 
     let cancelled = false
+    let resolved = false
+
+    const markReady = () => {
+      if (cancelled || resolved) return
+      resolved = true
+      setReady(true)
+      setChecking(false)
+      // Clean tokens from address bar once verified
+      try {
+        if (window.location.search || window.location.hash) {
+          window.history.replaceState({}, document.title, '/reset-password')
+        }
+      } catch {}
+    }
+
+    const markFailed = (message) => {
+      if (cancelled || resolved) return
+      resolved = true
+      if (message) setLinkError(message)
+      setChecking(false)
+    }
+
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       if (cancelled) return
-      if (event === 'PASSWORD_RECOVERY' || (event === 'SIGNED_IN' && session)) {
-        setReady(true)
-        setChecking(false)
+      if (event === 'PASSWORD_RECOVERY' || ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session)) {
+        markReady()
       }
     })
 
-    // Session may already have been created before this component mounted
-    supabase.auth.getSession().then(({ data }) => {
-      if (cancelled) return
-      if (data?.session) setReady(true)
-      setChecking(false)
-    }).catch(() => !cancelled && setChecking(false))
+    async function verifyRecoveryLink() {
+      try {
+        const tokenHash    = searchParams.get('token_hash') || hashParams.get('token_hash')
+        const typeParam    = searchParams.get('type') || hashParams.get('type')
+        const code         = searchParams.get('code')
+        const accessToken  = hashParams.get('access_token')
+        const refreshToken = hashParams.get('refresh_token')
+
+        // Case A: OTP / Admin generate_link (?token_hash=...&type=recovery)
+        if (tokenHash && (!typeParam || typeParam === 'recovery')) {
+          const { data, error: otpErr } = await supabase.auth.verifyOtp({
+            token_hash: tokenHash,
+            type: 'recovery',
+          })
+          if (otpErr) {
+            markFailed(otpErr.message || 'This reset link has expired or was already used.')
+            return
+          }
+          if (data?.session) {
+            markReady()
+            return
+          }
+        }
+
+        // Case B: PKCE flow (?code=...)
+        if (code) {
+          const { data, error: codeErr } = await supabase.auth.exchangeCodeForSession(code)
+          if (codeErr) {
+            // Check if supabase-js auto-exchanged it already before failing
+            const { data: existing } = await supabase.auth.getSession()
+            if (existing?.session) {
+              markReady()
+              return
+            }
+            markFailed(codeErr.message || 'This reset link has expired or was already used.')
+            return
+          }
+          if (data?.session) {
+            markReady()
+            return
+          }
+        }
+
+        // Case C: Implicit hash flow (#access_token=...&refresh_token=...)
+        if (accessToken && refreshToken) {
+          const { data, error: sessErr } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          })
+          if (sessErr) {
+            markFailed(sessErr.message || 'This reset link has expired or was already used.')
+            return
+          }
+          if (data?.session) {
+            markReady()
+            return
+          }
+        }
+
+        // Case D: Session may already have been established by detectSessionInUrl
+        const { data: current } = await supabase.auth.getSession()
+        if (current?.session) {
+          markReady()
+          return
+        }
+
+        // Give detectSessionInUrl / auth state listener a brief window before failing
+        setTimeout(async () => {
+          if (cancelled || resolved) return
+          const { data: retry } = await supabase.auth.getSession()
+          if (retry?.session) {
+            markReady()
+          } else {
+            markFailed('This reset link is invalid or has expired.')
+          }
+        }, 1500)
+      } catch (err) {
+        markFailed(err?.message || 'Could not verify reset link.')
+      }
+    }
+
+    verifyRecoveryLink()
 
     return () => {
       cancelled = true
@@ -67,9 +170,10 @@ export default function ResetPassword() {
     try {
       await updateOwnPassword(password)
       setDone(true)
+      if (clearPasswordRecovery) clearPasswordRecovery()
       // End the recovery session so they sign in fresh with the new password
       await supabase.auth.signOut().catch(() => {})
-      setTimeout(() => navigate('/login', { replace: true }), 2500)
+      setTimeout(() => navigate('/login', { replace: true }), 2200)
     } catch (err) {
       const msg = err?.message || 'Could not update password.'
       setError(/same as the old|different from the old/i.test(msg) ? 'Please choose a password you have not used before.' : msg)
@@ -110,7 +214,7 @@ export default function ResetPassword() {
             <p style={{ color: '#94a3b8', fontSize: 14, lineHeight: 1.5, margin: '0 0 20px' }}>
               {linkError || 'This reset link is invalid or has expired.'} Request a new one from the sign-in page, or ask your administrator to reset your password.
             </p>
-            <button onClick={() => navigate('/login', { replace: true })}
+            <button onClick={() => { if (clearPasswordRecovery) clearPasswordRecovery(); navigate('/login', { replace: true }) }}
               style={{ background: '#3cb27f', color: '#fff', border: 'none', borderRadius: 12, height: 46, width: '100%', fontWeight: 600, fontSize: 15, cursor: 'pointer' }}>
               Back to sign in
             </button>
@@ -154,4 +258,3 @@ export default function ResetPassword() {
     </div>
   )
 }
-

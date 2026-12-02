@@ -1,4 +1,5 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { useEffect } from 'react'
 import { AuthProvider, useAuth } from './lib/auth.jsx'
 import AppShell from './components/layout/AppShell.jsx'
 import Login from './pages/Login.jsx'
@@ -24,8 +25,23 @@ import OAuthLoginPage from './pages/OAuthLoginPage.jsx'
 import LoadingScreen from './components/layout/LoadingScreen.jsx'
 import { hasModulePermission } from './lib/permissions.js'
 
+function hasRecoveryLink(location) {
+  const hash = location.hash || ''
+  const search = location.search || ''
+  return (
+    /(?:^|[#&?])type=recovery(?:&|$)/i.test(hash) ||
+    /(?:^|[?&])type=recovery(?:&|$)/i.test(search) ||
+    /(?:^|[#&?])error_code=otp_expired(?:&|$)/i.test(hash) ||
+    /(?:^|[?&])error_code=otp_expired(?:&|$)/i.test(search)
+  )
+}
+
 function ProtectedRoute({ children, moduleKey }) {
-  const { user, loading } = useAuth()
+  const { user, loading, isPasswordRecovery } = useAuth()
+  const location = useLocation()
+  if (isPasswordRecovery || hasRecoveryLink(location)) {
+    return <Navigate to={`/reset-password${location.search}${location.hash}`} replace />
+  }
   if (loading) return <LoadingScreen />
   if (!user) return <Navigate to="/login" replace />
   if (moduleKey && !hasModulePermission(user, moduleKey)) return <Navigate to="/dashboard" replace />
@@ -33,15 +49,35 @@ function ProtectedRoute({ children, moduleKey }) {
 }
 
 function PublicRoute({ children }) {
-  const { user, loading } = useAuth()
+  const { user, loading, isPasswordRecovery } = useAuth()
+  const location = useLocation()
+  if (isPasswordRecovery || hasRecoveryLink(location)) {
+    return <Navigate to={`/reset-password${location.search}${location.hash}`} replace />
+  }
   if (loading) return <LoadingScreen />
   if (user) return <Navigate to="/dashboard" replace />
   return children
 }
 
+function RecoveryRedirectGuard() {
+  const { isPasswordRecovery } = useAuth()
+  const location = useLocation()
+  const navigate = useNavigate()
+
+  useEffect(() => {
+    if (location.pathname !== '/reset-password' && (isPasswordRecovery || hasRecoveryLink(location))) {
+      navigate(`/reset-password${location.search}${location.hash}`, { replace: true })
+    }
+  }, [isPasswordRecovery, location.pathname, location.search, location.hash, navigate])
+
+  return null
+}
+
 function AppRoutes() {
   return (
-    <Routes>
+    <>
+      <RecoveryRedirectGuard />
+      <Routes>
       {/* Public */}
       <Route path="/login" element={<PublicRoute><Login /></PublicRoute>} />
       <Route path="/reset-password" element={<ResetPassword />} />
@@ -68,7 +104,8 @@ function AppRoutes() {
 
       {/* Fallback */}
       <Route path="*" element={<Navigate to="/dashboard" replace />} />
-    </Routes>
+      </Routes>
+    </>
   )
 }
 
