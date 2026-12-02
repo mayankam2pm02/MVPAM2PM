@@ -59,6 +59,33 @@ export const supabase = createClient(supabaseUrl, supabaseKey, {
   }
 })
 
+/**
+ * Creates a new Supabase Auth user (e.g., when HR hires a candidate or an Admin
+ * adds a team member/company admin) WITHOUT logging out the currently signed-in
+ * user or switching their active session.
+ */
+async function provisionAuthUserWithoutSwitchingSession({ email, password, metadata }) {
+  if (!isConfigured || !email || !password) return null
+  const isolatedClient = createClient(supabaseUrl, supabaseKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      storageKey: `sb-provision-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    }
+  })
+  const { data, error } = await isolatedClient.auth.signUp({
+    email,
+    password,
+    options: { data: metadata }
+  })
+  if (error) {
+    console.warn('Supabase auth provisioning note:', error.message)
+    return null
+  }
+  return data
+}
+
 // ─── LOCAL STORAGE MOCK DATABASE (PREVIEW MODE) ────────────────
 
 const getMockDB = (key, initial) => {
@@ -588,18 +615,16 @@ export async function createCompany({ name, admin_name, admin_email, admin_passw
         .single()
 
       if (!compErr && compData) {
-        // Also sign up in Supabase auth if possible
+        // Provision client admin account in Supabase Auth without switching current Super Admin session
         try {
-          await supabase.auth.signUp({
+          await provisionAuthUserWithoutSwitchingSession({
             email: admin_email,
             password: admin_password,
-            options: {
-              data: {
-                name: admin_name,
-                role: 'admin',
-                title: 'Client Administrator',
-                company_id: compData.id
-              }
+            metadata: {
+              name: admin_name,
+              role: 'admin',
+              title: 'Client Administrator',
+              company_id: compData.id
             }
           })
         } catch (e) {
@@ -1233,19 +1258,17 @@ export async function createTeamMember({ name, email, password, role, title, com
   filteredEmps.unshift(empRecord)
   saveMockDB('employees', filteredEmps)
 
-  // 4. If Supabase configured, attempt sync (signUp + profile upsert + employee insert)
+  // 4. If Supabase configured, provision auth account without switching current Admin/HR session
   if (isConfigured) {
     try {
-      const { data: authData } = await supabase.auth.signUp({
+      const authData = await provisionAuthUserWithoutSwitchingSession({
         email: normEmail,
         password: finalPassword,
-        options: {
-          data: {
-            name,
-            role: finalRole,
-            title: finalTitle,
-            company_id: company_id || null
-          }
+        metadata: {
+          name,
+          role: finalRole,
+          title: finalTitle,
+          company_id: company_id || null
         }
       })
       const userId = authData?.user?.id || newId
@@ -1262,6 +1285,7 @@ export async function createTeamMember({ name, email, password, role, title, com
 
       await supabase.from('employees').upsert({
         emp_id: empId,
+        ...(authData?.user?.id ? { profile_id: authData.user.id } : {}),
         name,
         email: normEmail,
         job_title: finalTitle,
@@ -1491,18 +1515,22 @@ export async function createEmployee(employee, companyId = null) {
 
       if (!error && data) {
         try {
-          await supabase.auth.signUp({
+          const authData = await provisionAuthUserWithoutSwitchingSession({
             email: finalEmp.email,
             password: password,
-            options: {
-              data: {
-                name: finalEmp.name,
-                role: 'employee',
-                title: finalEmp.job_title || 'Employee',
-                company_id: finalEmp.company_id || null
-              }
+            metadata: {
+              name: finalEmp.name,
+              role: 'employee',
+              title: finalEmp.job_title || 'Employee',
+              company_id: finalEmp.company_id || null
             }
           })
+          if (authData?.user?.id && data.id) {
+            await supabase
+              .from('employees')
+              .update({ profile_id: authData.user.id })
+              .eq('id', data.id)
+          }
         } catch (e) {
           // best effort
         }
